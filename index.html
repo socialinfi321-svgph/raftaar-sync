@@ -85,7 +85,7 @@
 <body>
 <main>
   <h1>Raftaar channel sync</h1>
-  <p class="lead">Teacher ka @handle daalo. Uske channel, playlists aur videos apne aap Supabase me save ho jaayenge. Ye page sirf tumhare liye hai, password ke bina kuch nahi chalta.</p>
+  <p class="lead">Teacher ka @handle daalo. Uske channel ke saare videos (playlist me ho ya na ho, Shorts bhi) aur saari playlists apne aap Supabase me save ho jaayenge. Bade channel me kuch minute lagte hain, page khud aage badhta rehta hai. Ye page sirf tumhare liye hai, password ke bina kuch nahi chalta.</p>
 
   <section aria-labelledby="h-pw">
     <h2 id="h-pw">Password</h2>
@@ -211,7 +211,14 @@
           .catch(function (e) { log(e.message, 'bad'); })
           .then(function () { setBusy(false); return reload(); });
       });
-      btns.appendChild(syncBtn); btns.appendChild(togBtn);
+      btns.appendChild(syncBtn);
+      if (c.sync_cursor) {
+        var restartBtn = document.createElement('button');
+        restartBtn.type = 'button'; restartBtn.className = 'small quiet'; restartBtn.textContent = 'Shuru se';
+        restartBtn.addEventListener('click', function () { syncOne(c.handle, true).then(reload); });
+        btns.appendChild(restartBtn);
+      }
+      btns.appendChild(togBtn);
       top.appendChild(h); top.appendChild(btns);
 
       var meta = document.createElement('div');
@@ -223,7 +230,7 @@
 
       var st = document.createElement('div');
       var text = c.active ? (c.last_status || 'abhi tak sync nahi hua') : 'pause hai (sync me shaamil nahi)';
-      st.className = 'meta status ' + (!c.active ? 'paused' : /^FAILED|nahi mila/i.test(c.last_status || '') ? 'bad' : /^ok/.test(c.last_status || '') ? 'ok' : '');
+      st.className = 'meta status ' + (!c.active ? 'paused' : /^FAILED|nahi mila/i.test(c.last_status || '') ? 'bad' : /^ok/.test(c.last_status || '') ? 'ok' : /^adhura/.test(c.last_status || '') ? 'paused' : '');
       st.textContent = text + ' - ' + ago(c.last_synced_at);
 
       li.appendChild(top); li.appendChild(meta); li.appendChild(st);
@@ -242,15 +249,23 @@
     });
   }
 
-  function syncOne(handle) {
+  // One request handles up to ~1000 videos. Big channels need several requests, so we keep asking until done.
+  function syncOne(handle, restart) {
     setBusy(true);
-    log('Sync shuru: ' + handle + ' (30-60 second lag sakte hain)...', 'warn');
-    return api('sync', { handle: handle }).then(function (r) {
-      (r.log || []).forEach(function (l) { log('  ' + l); });
-      log(r.ok ? ('Ho gaya: ' + handle + ' - ' + r.note) : ('Dikkat: ' + handle + ' - ' + r.note), r.ok ? 'ok' : 'bad');
-      return r.ok;
-    }).catch(function (e) {
-      log('Fail: ' + handle + ' - ' + e.message, 'bad');
+    var step = 0, MAX_STEPS = 30;
+    function next(isRestart) {
+      step++;
+      log('Sync chal raha hai: ' + handle + (step > 1 ? ' (step ' + step + ')' : '') + ' - 30-60 second lag sakte hain...', 'warn');
+      return api('sync', { handle: handle, restart: !!isRestart }).then(function (r) {
+        (r.log || []).forEach(function (l) { log('  ' + l); });
+        if (!r.ok) { log('Dikkat: ' + handle + ' - ' + r.note, 'bad'); return false; }
+        if (r.done) { log('Ho gaya: ' + handle + ' - ' + r.note, 'ok'); return true; }
+        if (step >= MAX_STEPS) { log('Ruk gaya (' + handle + '): ' + r.note + ' - "Sync" dobara dabao.', 'warn'); return true; }
+        return next(false);
+      });
+    }
+    return next(restart).catch(function (e) {
+      log('Fail: ' + handle + ' - ' + e.message + ' (dobara "Sync" dabaoge to wahin se aage badhega)', 'bad');
       return false;
     }).then(function (ok) { setBusy(false); return ok; });
   }
