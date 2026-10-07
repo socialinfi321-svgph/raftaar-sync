@@ -1,6 +1,6 @@
 // Admin API used by the page (index.html). Every request needs the ADMIN_PASSWORD.
 import crypto from 'node:crypto';
-import { makeCtx, syncChannel, listChannelRows, setChannelStatus, sbWrite, csv, normHandle, validHandle, SyncError } from '../lib/core.js';
+import { makeCtx, syncChannelChunk, listChannelRows, setChannelStatus, saveChunkState, sbWrite, csv, normHandle, validHandle, SyncError } from '../lib/core.js';
 
 const sha = (s) => crypto.createHash('sha256').update(String(s ?? '')).digest();
 
@@ -62,15 +62,24 @@ export default async function handler(req, res) {
       const rows = await listChannelRows(ctx);
       const row = findRow(rows, normHandle(body.handle));
       if (!row) throw new SyncError('Pehle channel ko list me add karo.');
-      let result;
+      const cursor = body.restart ? null : row.sync_cursor || null;
+      let r;
       try {
-        result = await syncChannel(ctx, { handle: row.handle, subjects: csv(row.subjects), class_levels: csv(row.class_levels) }, { deadline: Date.now() + 40000 });
+        r = await syncChannelChunk(ctx, { handle: row.handle, subjects: csv(row.subjects), class_levels: csv(row.class_levels) }, cursor, { startedAt: Date.now() });
       } catch (e) {
         await setChannelStatus(ctx, row.handle, 'FAILED: ' + e.message);
         throw e;
       }
-      await setChannelStatus(ctx, row.handle, result.note);
-      return res.status(200).json({ ok: result.ok, handle: row.handle, videos: result.videos, note: result.note, log: result.log });
+      await saveChunkState(ctx, row.handle, r);
+      return res.status(200).json({ ok: r.ok, done: r.done, saved: r.saved, total: r.total, note: r.note, log: r.log });
+    }
+
+    if (body.action === 'reset') {
+      const rows = await listChannelRows(ctx);
+      const row = findRow(rows, normHandle(body.handle));
+      if (!row) throw new SyncError('Ye channel list me nahi hai.');
+      await sbWrite(ctx, 'PATCH', `sync_channels?handle=eq.${encodeURIComponent(row.handle)}`, { sync_cursor: null, last_status: 'reset: agla Sync shuru se hoga' });
+      return res.status(200).json({ ok: true });
     }
 
     return res.status(400).json({ error: 'Unknown action.' });
