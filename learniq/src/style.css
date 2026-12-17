@@ -207,3 +207,6 @@
 .pdf-modal .ok-note{margin:0;font-size:12px;color:#11733d;background:#f0faf4;border-radius:7px;padding:9px 11px}
 .pdf-modal .bad-note{margin:0;font-size:12px;color:#b3261e;background:#fff3f2;border-radius:7px;padding:9px 11px;word-break:break-word}
 .pdf-modal .dt-actions{justify-content:flex-end;align-items:center}
+.sb-modal{width:min(620px,100%)}.sb-question{margin:0;font:700 15px Manrope;color:#17212f}
+.sb-targets{display:grid;grid-template-columns:1fr 1fr;gap:10px}.sb-targets .soft-btn{flex-direction:column;align-items:flex-start;padding:14px;gap:4px}.sb-targets b{font-size:14px;color:#17212f}.sb-targets small{font-size:10.5px;color:#8995a0;font-weight:500}
+.sb-group{border:1px solid #e7ecf0;border-radius:10px;padding:12px}.sb-group-head{display:flex;justify-content:space-between;font-size:12px;margin-bottom:8px;color:#52606d}.sb-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}

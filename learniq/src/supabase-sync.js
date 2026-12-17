@@ -4,12 +4,18 @@
  * Path: this app → local proxy /api/learniq → your Vercel site /api/learniq → Supabase.
  * The Supabase URL and key live only in Vercel. The app sends the Vercel ADMIN_PASSWORD with each request.
  *
- * Only questions that are new or changed since the last send go out (a hash of what was sent is kept on the
- * local row). Every question gets a fixed source_key, so sending again updates the same Supabase row.
+ * Before sending, the admin chooses the table (target):
+ *   "questions" → public.questions
+ *   "pyq"       → public.pyq_questions (exam_year must be a number; the admin is asked when a question has none)
+ * and confirms subject / chapter per group (one group = one PDF + chapter), pre-filled from the PDF.
+ *
+ * Only questions that are new or changed since the last send TO THAT TABLE go out (a hash per table is kept
+ * on the local row). Every question has a fixed source_key, so sending again updates the same Supabase row.
  * Questions still in Review are never sent. Deleting a question here does NOT delete it in Supabase.
  */
 import { db, sortQuestions } from "./db.js";
 
+export const TARGETS = { questions: "Questions", pyq: "PYQ" };
 const MAX_BATCH_BYTES = 3_000_000; // Vercel accepts up to 4.5 MB per request
 const MAX_BATCH_ROWS = 20;
 const SENT_FIELDS = ["subject", "chapter_name_en", "chapter_name_hi", "question_text_en", "question_text_hi",
@@ -25,6 +31,10 @@ async function hashOf(text) {
 }
 
 const parseSpec = s => { if (!s) return null; if (typeof s === "object") return s; try { return JSON.parse(s); } catch { return null; } };
+// "NEET 2019", "AIPMT-2014", "2019.pdf" → 2019; nothing found → null
+export const yearOf = s => { const m = String(s || "").match(/(?<!\d)(19[5-9]\d|20\d\d)(?!\d)/); return m ? Number(m[1]) : null; };
+// what was last sent to this table (rows sent before tables could be chosen went to "questions")
+const sentHash = (q, target) => q.synced?.[target] ?? (target === "questions" ? q.synced_hash : undefined);
 
 // What one local row looks like in Supabase (images still as data URLs; the server uploads them).
 export function toRemote(q, fileName) {
@@ -49,10 +59,10 @@ async function call(body) {
   return json;
 }
 
-export const checkSupabase = password => call({ action: "check", password });
+export const checkSupabase = (password, target) => call({ action: "check", password, target });
 
-// Rows that are new or changed since the last send.
-export async function unsentQuestions() {
+// Rows that are new or changed since the last send to this table.
+export async function unsentQuestions(target) {
   const [rows, imports] = await Promise.all([db.questions.toArray(), db.imports.toArray()]);
   const files = new Map(imports.map(im => [im.id, im.file_name]));
   const out = [];
@@ -61,14 +71,55 @@ export async function unsentQuestions() {
     const remote = toRemote(q, files.get(q.import_id));
     const json = JSON.stringify(remote);
     const hash = await hashOf(json);
-    if (hash !== q.synced_hash) out.push({ id: q.id, remote, json, hash });
+    if (hash !== sentHash(q, target)) out.push({ id: q.id, q, remote, json, hash, file: files.get(q.import_id) || "" });
   }
   return out;
 }
 
+// Groups to confirm before sending: one per PDF + subject + chapter, pre-filled with what was read from the PDF.
+// noYear = questions without a year in their exam_year; yearGuess = a year in the PDF's file name, if any.
+export async function groupsToConfirm(target) {
+  const groups = new Map();
+  for (const it of await unsentQuestions(target)) {
+    const k = [it.q.import_id ?? "", it.q.subject, it.q.chapter_name_en, it.q.chapter_name_hi].join("\u0001");
+    if (!groups.has(k)) groups.set(k, { key: k, ids: [], noYearIds: [], file: it.file, subject: it.q.subject || "",
+      chapter_name_en: it.q.chapter_name_en || "", chapter_name_hi: it.q.chapter_name_hi || "", yearGuess: yearOf(it.file), year: "", noAnswer: 0 });
+    const g = groups.get(k);
+    g.ids.push(it.id);
+    if (!yearOf(it.q.exam_year)) g.noYearIds.push(it.id);
+    if (!/^[ABCD]$/.test(it.q.correct_option || "")) g.noAnswer++;
+  }
+  return [...groups.values()].map(g => ({ ...g, year: g.yearGuess ? String(g.yearGuess) : "" }));
+}
+
+// Problems that stop the send (shown to the admin before anything is saved).
+export function confirmProblems(groups, target) {
+  const out = [];
+  groups.forEach((g, i) => {
+    const name = `${g.file || "PDF"} · ${g.chapter_name_en || "chapter?"}`;
+    if (!g.subject.trim()) out.push(`${name}: subject likho`);
+    if (target === "questions" && (!g.chapter_name_en.trim() || !g.chapter_name_hi.trim())) out.push(`${name}: chapter ka naam English aur Hindi dono mein likho`);
+    if (target === "pyq" && g.noYearIds.length && !yearOf(g.year)) out.push(`${name}: ${g.noYearIds.length} questions mein year nahi mila — year likho (jaise 2019)`);
+    if (g.noAnswer) out.push(`${name}: ${g.noAnswer} questions ka correct option (A/B/C/D) khali hai — Question Bank mein Edit karke bharo`);
+  });
+  return out;
+}
+
+// Write the confirmed subject / chapter (and, for PYQ, the year for questions without one) to the local rows.
+export async function applyConfirmed(groups, target) {
+  await db.transaction("rw", db.questions, async () => {
+    for (const g of groups) {
+      const patch = { subject: g.subject.trim(), chapter_name_en: g.chapter_name_en.trim(), chapter_name_hi: g.chapter_name_hi.trim() };
+      for (const id of g.ids) await db.questions.update(id, patch);
+      if (target === "pyq" && yearOf(g.year)) for (const id of g.noYearIds) await db.questions.update(id, { exam_year: String(yearOf(g.year)) });
+    }
+  });
+}
+
 // onProgress({ done, total }) after each batch. Stops at the first failed batch; what was sent stays sent.
-export async function sendToSupabase({ password, onProgress = () => {} }) {
-  const todo = await unsentQuestions();
+export async function sendToSupabase({ password, target, onProgress = () => {} }) {
+  if (!TARGETS[target]) throw new Error("Pehle chuno: Questions ya PYQ");
+  const todo = await unsentQuestions(target);
   const total = todo.length;
   if (!total) return { sent: 0, total: 0 };
 
@@ -83,13 +134,15 @@ export async function sendToSupabase({ password, onProgress = () => {} }) {
   let sent = 0;
   onProgress({ done: 0, total });
   for (const batch of batches) {
-    const r = await call({ action: "save", password, rows: batch.map(b => b.remote) });
+    const r = await call({ action: "save", password, target, rows: batch.map(b => b.remote) });
     const urls = new Map((r.saved || []).map(s => [s.source_key, s]));
     const at = new Date().toISOString();
     await db.transaction("rw", db.questions, async () => {
       for (const b of batch) {
         const u = urls.get(b.remote.source_key) || {};
-        await db.questions.update(b.id, { synced_hash: b.hash, synced_at: at, diagram_url: u.diagram_url || "", option_diagram_url: u.option_diagram_url || "" });
+        const cur = (await db.questions.get(b.id)) || {};
+        await db.questions.update(b.id, { synced: { ...(cur.synced || {}), [target]: b.hash }, synced_at: at,
+          diagram_url: u.diagram_url || "", option_diagram_url: u.option_diagram_url || "" });
       }
     });
     sent += batch.length;

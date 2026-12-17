@@ -1,7 +1,11 @@
 // Learniq → real Supabase. The Learniq app (learniq/ folder, runs on your computer) sends approved questions here,
 // and this function saves them. It uses env vars this Vercel project already has:
 //   SUPABASE_URL, SUPABASE_SERVICE_KEY, ADMIN_PASSWORD
-// Optional: LEARNIQ_TABLE (default "questions"), LEARNIQ_BUCKET (default "question-diagrams").
+// Optional: LEARNIQ_TABLE (default "questions"), LEARNIQ_PYQ_TABLE (default "pyq_questions"),
+// LEARNIQ_BUCKET (default "question-diagrams").
+//
+// target "questions" → questions table (exam_year as text, solution in solution_short_en/hi)
+// target "pyq"       → pyq_questions table (exam_year integer, question_type 'objective', solution in answer_text_en/hi)
 //
 // Diagrams are stored as image FILES in Supabase Storage; the table row keeps only their public URL.
 // A row is matched by source_key (a fixed id the app gives each question), so pressing the button again
@@ -10,7 +14,7 @@
 // This file does not import lib/core.js and changes nothing in the channel-sync code.
 import crypto from 'node:crypto';
 
-const TABLE = process.env.LEARNIQ_TABLE || 'questions';
+const TABLES = { questions: process.env.LEARNIQ_TABLE || 'questions', pyq: process.env.LEARNIQ_PYQ_TABLE || 'pyq_questions' };
 const BUCKET = process.env.LEARNIQ_BUCKET || 'question-diagrams';
 const MAX_ROWS = 25;
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
@@ -21,8 +25,13 @@ const TEXT_COLS = [
   'question_text_en', 'question_text_hi',
   'option_a_en', 'option_a_hi', 'option_b_en', 'option_b_hi',
   'option_c_en', 'option_c_hi', 'option_d_en', 'option_d_hi',
-  'solution_short_en', 'solution_short_hi', 'exam_year', 'question_number', 'source_file',
+  'question_number', 'source_file',
 ];
+const CHECK_COLS = {
+  questions: 'source_key,diagram_url,option_diagram_url,diagram_svg,diagram_spec,source_page,source_file,question_number,solution_short_en',
+  pyq: 'source_key,diagram_url,option_diagram_url,diagram_svg,diagram_spec,source_page,source_file,question_number,chapter_name_en,chapter_name_hi,answer_text_en,question_type',
+};
+const yearOf = (s) => { const m = String(s || '').match(/(?<!\d)(19[5-9]\d|20\d\d)(?!\d)/); return m ? Number(m[1]) : null; };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIME_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 
@@ -75,12 +84,30 @@ async function storeImage(sb, value, sourceKey, name) {
   return `${sb.url}/storage/v1/object/public/${BUCKET}/${path}`;
 }
 
-async function toDbRow(sb, r) {
-  const key = String(r?.source_key || '');
-  if (!UUID.test(key)) throw new UserError('source_key galat hai');
+// Checked for every row BEFORE any image is uploaded, so a bad row leaves nothing half-saved.
+function checkRow(r, target) {
+  const label = `Q${clean(r?.question_number, 20) || '?'}`;
+  if (!UUID.test(String(r?.source_key || ''))) throw new UserError(`${label}: source_key galat hai`);
+  if (!/^[ABCD]$/.test(r.correct_option)) throw new UserError(`${label}: correct option A/B/C/D nahi hai`);
+  if (!clean(r.subject).trim()) throw new UserError(`${label}: subject khali hai`);
+  if (target === 'pyq' && !yearOf(r.exam_year)) throw new UserError(`${label}: year nahi mila (PYQ me year number zaroori hai)`);
+}
+
+async function toDbRow(sb, r, target) {
+  const key = String(r.source_key);
   const row = { source_key: key };
   for (const c of TEXT_COLS) row[c] = clean(r[c]);
-  row.correct_option = /^[ABCD]$/.test(r.correct_option) ? r.correct_option : '';
+  row.correct_option = r.correct_option;
+  if (target === 'pyq') {
+    row.exam_year = yearOf(r.exam_year);
+    row.question_type = 'objective';
+    row.answer_text_en = clean(r.solution_short_en);
+    row.answer_text_hi = clean(r.solution_short_hi);
+  } else {
+    row.exam_year = clean(r.exam_year, 100);
+    row.solution_short_en = clean(r.solution_short_en);
+    row.solution_short_hi = clean(r.solution_short_hi);
+  }
   row.source_page = Number.isInteger(r.source_page) ? r.source_page : null;
   row.diagram_url = await storeImage(sb, r.diagram, key, 'diagram');
   row.option_diagram_url = await storeImage(sb, r.option_diagram, key, 'options');
@@ -106,13 +133,16 @@ export default async function handler(req, res) {
 
   try {
     const sb = env();
+    const target = body.target === 'pyq' ? 'pyq' : body.target === 'questions' ? 'questions' : null;
+    if (!target) throw new UserError('Table chuno: Questions ya PYQ.');
+    const TABLE = TABLES[target];
 
     // Is the table there with the columns we need?
     if (body.action === 'check') {
-      const r = await fetch(`${sb.url}/rest/v1/${TABLE}?select=source_key,diagram_url,option_diagram_url,diagram_svg,diagram_spec,source_page&limit=1`,
+      const r = await fetch(`${sb.url}/rest/v1/${TABLE}?select=${CHECK_COLS[target]}&limit=1`,
         { headers: headers(sb), signal: AbortSignal.timeout(15000) });
       if (!r.ok) throw await sbFail(`Table "${TABLE}" check`, r);
-      return res.status(200).json({ ok: true, table: TABLE, bucket: BUCKET });
+      return res.status(200).json({ ok: true, table: TABLE, bucket: BUCKET, target });
     }
 
     if (body.action === 'save') {
@@ -120,7 +150,8 @@ export default async function handler(req, res) {
       if (!rows.length) return res.status(400).json({ error: 'Koi question nahi bheja.' });
       if (rows.length > MAX_ROWS) return res.status(400).json({ error: `Ek baar me ${MAX_ROWS} se zyada questions nahi.` });
 
-      const dbRows = await Promise.all(rows.map((r) => toDbRow(sb, r))); // images upload in parallel (60 s limit)
+      rows.forEach((r) => checkRow(r, target));
+      const dbRows = await Promise.all(rows.map((r) => toDbRow(sb, r, target))); // images upload in parallel (60 s limit)
       const up = await fetch(`${sb.url}/rest/v1/${TABLE}?on_conflict=source_key`, {
         method: 'POST',
         headers: headers(sb, { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' }),
