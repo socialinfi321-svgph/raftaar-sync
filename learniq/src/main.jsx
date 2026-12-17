@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Database, ClipboardList, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles } from "lucide-react";
+import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles } from "lucide-react";
 import { db, COLUMNS, sortQuestions } from "./db.js";
 import { sleep, configureLimiter } from "./gemini.js";
 import { openPdf } from "./pdf.js";
-import { runPipeline, approvePending, listRuns, discardRun, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
+import { runPipeline, approvePending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
+import { sendToSupabase, checkSupabase, unsentQuestions } from "./supabase-sync.js";
 import { makeCleanDiagram, svgUrl, shownDiagram } from "./diagram.js";
 import "./style.css";
 
@@ -119,7 +120,7 @@ function App() {
   /* ------------------------------ review ------------------------------ */
   async function approve(item, answer, edits) {
     try {
-      const r = await approvePending({ item, answer, edits, key: geminiKey, model: modelName });
+      const r = await approvePending({ item, answer, edits });
       flash(`Q${item.question_number || ""} add ho gaya (PDF order mein)${r.warnings.length ? ` · ${r.warnings.join("; ")}` : ""}.`);
       await refresh();
     } catch (e) { flash(`Approve fail: ${e.message.slice(0, 160)}`); throw e; }
@@ -132,11 +133,17 @@ function App() {
   /* ----------------------------- table ops ----------------------------- */
   async function deleteQuestion(id) { await db.questions.delete(id); await refresh(); }
   async function deleteAll() {
-    if (!confirm(`Saare ${allQuestions.length} questions aur ${pending.length} review wale questions delete karne hain?`)) return;
+    if (!confirm(`Saare ${allQuestions.length} questions aur ${pending.length} review wale questions delete karne hain? (Asli Supabase mein bheje gaye questions wahan rahenge.)`)) return;
     await Promise.all([db.questions.clear(), db.verification_logs.clear(), db.imports.clear(), db.pending_questions.clear()]);
     pdfCache.clear(); setReport(null); await refresh();
   }
-  async function saveEdit() { await db.questions.put(editing); setEditing(null); await refresh(); flash("Question updated."); }
+  async function saveEdit() {
+    // keep the Supabase link (source_key) and send state from the stored row; clean repeated option text
+    const cur = (await db.questions.get(editing.id)) || {};
+    const keep = Object.fromEntries(["source_key", "synced_hash", "synced_at", "diagram_url", "option_diagram_url"].filter(f => cur[f] !== undefined).map(f => [f, cur[f]]));
+    await db.questions.put(fixRepeats({ ...editing, ...keep }));
+    setEditing(null); await refresh(); flash("Question updated.");
+  }
 
   function downloadPdf({ lang, answers, title, source }) {
     const src = pdfSources.find(s => s.value === source);
@@ -166,8 +173,9 @@ function App() {
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${heading}</title>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-@page{size:A4;margin:14mm 12mm}
-body{font-family:'Noto Sans','Noto Sans Devanagari',sans-serif;color:#111;font-size:11.5pt;margin:0}
+@page{size:A4;margin:0}
+body{font-family:'Noto Sans','Noto Sans Devanagari',sans-serif;color:#111;font-size:11.5pt;margin:0;padding:0 12mm}
+.sheet{width:100%;border-collapse:collapse}.sheet td{padding:0}.sheet .gap{height:14mm}
 h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:#555;font-size:9.5pt;margin-bottom:14px;padding-bottom:10px;border-bottom:2px solid #111}
 .q{break-inside:avoid;padding:9px 0 10px;border-bottom:1px solid #ddd}
 .qh{display:flex;gap:8px;align-items:center;margin-bottom:3px}.n{font-weight:700}.yr{font-size:8.5pt;color:#8a5d06;background:#fff6dc;border:1px solid #f0dfa6;border-radius:3px;padding:0 5px}
@@ -177,7 +185,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:3px 18px;margin-top:6px}.opt{line-height:1.45}.opt b{font-weight:600}.opt.ok{color:#11733d;font-weight:600}.sep{color:#999}
 .sol{margin-top:6px;font-size:10pt;color:#11733d;background:#f2faf5;padding:5px 8px;border-radius:4px}
 .key{break-before:page}.key h2{text-align:center;font-size:15pt}.kg{display:grid;grid-template-columns:repeat(8,1fr);gap:6px 10px;font-size:10.5pt}.kg span{border-bottom:1px dotted #bbb;padding:3px 0}
-</style></head><body><h1>${heading}</h1><div class="sub">${esc(first?.subject || "")} · ${list.length} Questions</div>${items}${key}</body></html>`;
+</style></head><body><table class="sheet"><thead><tr><td class="gap"></td></tr></thead><tfoot><tr><td class="gap"></td></tr></tfoot><tbody><tr><td><h1>${heading}</h1><div class="sub">${esc(first?.subject || "")} · ${list.length} Questions</div>${items}${key}</td></tr></tbody></table></body></html>`;
     const frame = document.createElement("iframe");
     frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
     document.body.appendChild(frame);
@@ -192,13 +200,41 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       setTimeout(() => frame.remove(), 60000);
     })();
     setPdfOpts(null);
-    flash("Print window mein 'Save as PDF' choose karo.");
+    flash("Print window mein 'Save as PDF' choose karo. URL/date nahi chhapega; phir bhi dikhe to 'More settings' mein 'Headers and footers' ka tick hatao.");
   }
 
   function exportCsv() {
     const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const csv = "﻿" + [COLUMNS.join(","), ...filtered.map(q => COLUMNS.map(c => esc(q[c])).join(","))].join("\n");
     const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" })); a.download = "questions.csv"; a.click();
+  }
+
+  /* ------------------------ real Supabase (via Vercel) ------------------------ */
+  const [sbOpen, setSbOpen] = useState(false);
+  const [sbPw, setSbPw] = useState(() => sessionStorage.getItem("learniq_admin_pw") || "");
+  const [sbBusy, setSbBusy] = useState(false);
+  const [sbProg, setSbProg] = useState(null);
+  const [sbMsg, setSbMsg] = useState(null); // { ok: bool, text }
+  const [unsent, setUnsent] = useState(null);
+  useEffect(() => { if (page === "table" || sbOpen) unsentQuestions().then(l => setUnsent(l.length)).catch(() => setUnsent(null)); }, [page, sbOpen, allQuestions]);
+  async function sbRun(kind) {
+    if (!sbPw) return setSbMsg({ ok: false, text: "Vercel wala ADMIN_PASSWORD daalo." });
+    sessionStorage.setItem("learniq_admin_pw", sbPw);
+    setSbBusy(true); setSbMsg(null); setSbProg(null);
+    let sent = 0;
+    try {
+      if (kind === "check") {
+        const r = await checkSupabase(sbPw);
+        setSbMsg({ ok: true, text: `Connection theek hai: table "${r.table}", images bucket "${r.bucket}".` });
+      } else {
+        const r = await sendToSupabase({ password: sbPw, onProgress: p => { sent = p.done; setSbProg(p); } });
+        setSbMsg({ ok: true, text: r.total ? `${r.sent} questions asli Supabase mein save ho gaye.` : "Sab pehle se bheje hue hain — kuch naya ya badla nahi." });
+        await refresh();
+      }
+    } catch (e) {
+      setSbMsg({ ok: false, text: e.message.slice(0, 400) + (sent ? ` · ${sent} bhej diye the, wo save hain; dobara dabao to baaki jayenge.` : "") });
+      await refresh();
+    } finally { setSbBusy(false); }
   }
 
   /* -------------------------------- test -------------------------------- */
@@ -232,7 +268,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       <header className="topbar"><button className="hamburger" onClick={() => setMenuOpen(true)}><Menu /></button><div><div className="crumb">LEARNIQ <span>/</span> {nav.find(n => n.id === page)?.label.toUpperCase()}</div><h1>{titles[page]}</h1></div><div className="top-right"><span className="model-chip"><Zap size={14} /> {modelName}</span><div className="avatar">L</div></div></header>
 
       {page === "upload" && <section className="content">
-        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract + translate, 1 call blind solve. Solver aur PDF ka answer mile tabhi save, warna Review. Answer kabhi apne aap nahi badlta.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
+        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call blind solve. Solver aur PDF ka answer mile tabhi save, warna Review. Answer kabhi apne aap nahi badlta.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
         <div className="stats"><div className="stat-card"><span>Questions saved</span><b>{allQuestions.length}</b><small>In this browser</small></div><div className="stat-card"><span>Review mein</span><b>{pending.length}</b><small>Admin ka faisla chahiye</small></div><div className="stat-card"><span>Chapters</span><b>{chapters.length}</b><small>In question bank</small></div></div>
         <div className="panel upload-panel">
           <div className="panel-head"><div><h3>New PDF import</h3><p>Chapter PDF ki headings se khud aata hai. Neeche wala chapter sirf tab lagega jab PDF mein heading na ho.</p></div><span className="step">01 / IMPORT</span></div>
@@ -265,13 +301,13 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       </section>}
 
       {page === "review" && <section className="content">
-        <div className="page-heading"><div><div className="eyebrow">ADMIN PANEL · REVIEW</div><h2>Questions jinpe aapka faisla chahiye</h2><p>Yahan wo questions hain jinme solver ka answer PDF key se nahi mila, PDF mein answer nahi tha, ya koi check fail hua (khali/same option, figure nahi mila, translation adhoori). Answer apne aap nahi badla gaya — sahi answer chuno, zarurat ho to text ya figure theek karo, aur Approve karo.</p></div></div>
+        <div className="page-heading"><div><div className="eyebrow">ADMIN PANEL · REVIEW</div><h2>Questions jinpe aapka faisla chahiye</h2><p>Yahan wo questions hain jinme solver ka answer PDF key se nahi mila, PDF mein answer nahi tha, ya koi check fail hua (khali/same option, figure nahi mila, English/Hindi text PDF mein nahi mila). Answer apne aap nahi badla gaya — sahi answer chuno, zarurat ho to text ya figure theek karo, aur Approve karo.</p></div></div>
         {pending.length ? <div className="review-list">{pending.map(it => <ReviewCard key={it.id} item={it} onApprove={approve} onReject={reject} diagramProps={diagramProps} />)}</div>
           : <div className="empty-test"><CheckCircle2 size={34} /><h3>Review ke liye kuch nahi hai</h3><p>Saare questions save ho chuke hain.</p></div>}
       </section>}
 
       {page === "database" && <section className="content wide-content">
-        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Table: <code>public.questions</code> · {allQuestions.length} records · PDF order</p></div><div className="head-actions"><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
+        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Table: <code>public.questions</code> · {allQuestions.length} records · PDF order</p></div><div className="head-actions"><button className="soft-btn primary-soft" onClick={() => { setSbMsg(null); setSbOpen(true); }} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo{unsent ? ` (${unsent})` : ""}</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
         <div className="table-toolbar"><div className="toolbar-left"><div className="searchbox"><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search any column…" /></div><select className="chapter-select" value={chapterFilter} onChange={e => setChapterFilter(e.target.value)}><option value="">All chapters</option>{chapters.map(c => <option key={c}>{c}</option>)}</select></div><span>{filtered.length} rows</span></div>
         <div className="table-wrap full-table"><table><thead><tr>{COLUMNS.map(c => <th key={c}>{c}</th>)}<th>diagram</th><th></th></tr></thead><tbody>
           {filtered.map(q => <tr key={q.id}>{COLUMNS.map(c => <td key={c} className={`${c === "id" ? "id-cell" : ""} ${c.endsWith("_hi") ? "hindi-cell" : ""}`}>{c === "correct_option" ? <span className="answer-tag">{q[c]}</span> : c === "created_at" ? (q[c] ? new Date(q[c]).toLocaleString() : "—") : <div className="cell-clamp" title={q[c]}>{q[c] || <span className="null">NULL</span>}</div>}</td>)}<td>{shownDiagram(q) || q.option_diagram ? <img className="thumb" src={shownDiagram(q) || q.option_diagram} alt="diagram" /> : <span className="null">—</span>}</td><td className="actions-cell"><button className="icon-btn" onClick={() => setEditing({ ...q })}>Edit</button><button className="icon-btn danger" onClick={() => deleteQuestion(q.id)}><Trash2 size={15} /></button></td></tr>)}
@@ -305,6 +341,16 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       <label>Language<select value={pdfOpts.lang} onChange={e => setPdfOpts({ ...pdfOpts, lang: e.target.value })}><option value="both">English + Hindi (dono)</option><option value="en">Sirf English</option><option value="hi">Sirf Hindi</option></select></label>
       <label>Answers<select value={pdfOpts.answers} onChange={e => setPdfOpts({ ...pdfOpts, answers: e.target.value })}><option value="end">Answer key end mein</option><option value="inline">Har question ke neeche answer + solution</option><option value="none">Answers nahi (sirf question paper)</option></select></label>
       <button className="primary-btn" onClick={() => downloadPdf(pdfOpts)}><Download size={17} /> Download PDF</button>
+    </div></div>}
+
+    {sbOpen && <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !sbBusy && setSbOpen(false)}><div className="edit-modal pdf-modal">
+      <div className="modal-head"><h3>Asli Supabase mein bhejo</h3><button className="icon-btn" disabled={sbBusy} onClick={() => setSbOpen(false)}><X /></button></div>
+      <p className="pdf-note">Question Bank ke {allQuestions.length} questions mein se <b>{unsent ?? "…"}</b> naye ya badle hue hain — sirf wahi jayenge. Review wale questions approve hone ke baad hi jayenge. Figure image ban kar Supabase Storage mein jata hai, table mein uska link.</p>
+      {server && !server.supabase && <p className="bad-note">learniq/.env mein <code>LEARNIQ_SERVER_URL=https://&lt;tumhari-vercel-site&gt;</code> daalo aur <code>npm run dev</code> dobara chalao.</p>}
+      <label>Admin password (Vercel ka ADMIN_PASSWORD)<input type="password" autoComplete="current-password" value={sbPw} onChange={e => setSbPw(e.target.value)} disabled={sbBusy} /></label>
+      {sbProg && <div className="progress-wrap"><div className="progress-label"><span>Bhej rahe hain…</span><span>{sbProg.done}/{sbProg.total}</span></div><div className="progress-track"><div style={{ width: `${sbProg.total ? (sbProg.done / sbProg.total) * 100 : 0}%` }} /></div></div>}
+      {sbMsg && <p className={sbMsg.ok ? "ok-note" : "bad-note"}>{sbMsg.text}</p>}
+      <div className="dt-actions"><button className="soft-btn" disabled={sbBusy} onClick={() => sbRun("check")}>Connection check</button><button className="primary-btn" disabled={sbBusy || !unsent} onClick={() => sbRun("send")}>{sbBusy ? <span className="spinner" /> : <CloudUpload size={17} />} {unsent ? `${unsent} questions bhejo` : "Bhejne ko kuch nahi"}</button></div>
     </div></div>}
 
     {editing && <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && setEditing(null)}><div className="edit-modal">

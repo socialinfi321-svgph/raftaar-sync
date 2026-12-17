@@ -1,2 +1,313 @@
-<!doctype html>
-<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="theme-color" content="#f8fafc"/><title>Learniq · Question Studio</title></head><body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body></html>
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Raftaar channel sync</title>
+<style>
+  :root {
+    --bg: #eef1f4;
+    --panel: #ffffff;
+    --ink: #151b23;
+    --muted: #5a6574;
+    --line: #d5dbe3;
+    --accent: #0e5a66;
+    --accent-ink: #ffffff;
+    --ok: #17653a;
+    --warn: #8a5a00;
+    --bad: #a12622;
+    --field: #f7f9fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12171d;
+      --panel: #1a212a;
+      --ink: #e8edf2;
+      --muted: #9aa6b4;
+      --line: #2c3541;
+      --accent: #4fb3c4;
+      --accent-ink: #08242a;
+      --ok: #5fcf8f;
+      --warn: #e0b35a;
+      --bad: #ff8b84;
+      --field: #141a21;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Devanagari", sans-serif;
+  }
+  main { max-width: 700px; margin: 0 auto; padding: 28px 16px 60px; }
+  h1 { font-size: 22px; line-height: 1.25; margin: 0 0 4px; font-weight: 650; }
+  h2 { font-size: 16px; margin: 0 0 12px; font-weight: 650; }
+  p.lead { margin: 0 0 22px; color: var(--muted); max-width: 60ch; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  input[type=text], input[type=password] {
+    width: 100%; padding: 10px 12px; font: inherit; color: var(--ink);
+    background: var(--field); border: 1px solid var(--line); border-radius: 8px;
+  }
+  input:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .row { display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 12px; }
+  @media (min-width: 560px) { .row.three { grid-template-columns: 1.4fr 1.4fr 1fr; } .row.pw { grid-template-columns: 1fr auto; align-items: end; } }
+  .hint { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; padding: 10px 16px; border-radius: 8px;
+    border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink);
+  }
+  button.quiet { background: transparent; color: var(--accent); }
+  button.small { padding: 6px 10px; font-size: 13px; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+  ul.channels { list-style: none; margin: 0; padding: 0; }
+  ul.channels li { display: grid; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); }
+  ul.channels li:first-child { border-top: 0; padding-top: 0; }
+  .ch-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; justify-content: space-between; }
+  .handle { font-weight: 650; word-break: break-all; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .status.ok { color: var(--ok); }
+  .status.bad { color: var(--bad); }
+  .status.paused { color: var(--warn); }
+  .empty { color: var(--muted); margin: 0; }
+  #log {
+    margin: 0; padding: 12px; min-height: 140px; max-height: 340px; overflow: auto;
+    background: var(--field); border: 1px solid var(--line); border-radius: 8px;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word;
+  }
+  #log .ok { color: var(--ok); } #log .bad { color: var(--bad); } #log .warn { color: var(--warn); } #log .dim { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Raftaar channel sync</h1>
+  <p class="lead">Teacher ka @handle daalo. Uske channel ke saare videos (playlist me ho ya na ho, Shorts bhi) aur saari playlists apne aap Supabase me save ho jaayenge. Bade channel me kuch minute lagte hain, page khud aage badhta rehta hai. Ye page sirf tumhare liye hai, password ke bina kuch nahi chalta.</p>
+
+  <section aria-labelledby="h-pw">
+    <h2 id="h-pw">Password</h2>
+    <div class="row pw">
+      <div>
+        <label for="pw">Admin password (Vercel me ADMIN_PASSWORD wala)</label>
+        <input id="pw" type="password" autocomplete="current-password">
+      </div>
+      <button id="btnLoad" type="button">List kholo</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-add">
+    <h2 id="h-add">Naya teacher jodo</h2>
+    <div class="row three">
+      <div>
+        <label for="handle">Channel @handle</label>
+        <input id="handle" type="text" placeholder="@ChannelName" autocapitalize="off" autocomplete="off" spellcheck="false">
+      </div>
+      <div>
+        <label for="subjects">Subjects</label>
+        <input id="subjects" type="text" placeholder="physics, chemistry" autocapitalize="off" autocomplete="off">
+      </div>
+      <div>
+        <label for="classes">Class</label>
+        <input id="classes" type="text" placeholder="10, 12" autocomplete="off">
+      </div>
+    </div>
+    <p class="hint">Subject aur class sirf tab kaam aate hain jab video ke title me likha na ho. Ek hi subject ya class likhoge to wahi default ban jaata hai. Khali chhod sakte ho.</p>
+    <div class="actions" style="margin-top:14px">
+      <button id="btnAdd" type="button">Jodo aur sync karo</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-list">
+    <h2 id="h-list">Teachers ki list</h2>
+    <div class="actions" style="margin-bottom:12px">
+      <button id="btnAll" type="button" class="quiet small">Sab active channels sync karo</button>
+    </div>
+    <ul id="channels" class="channels"></ul>
+    <p id="empty" class="empty">Password daal kar "List kholo" dabao.</p>
+  </section>
+
+  <section aria-labelledby="h-log">
+    <h2 id="h-log">Kya ho raha hai</h2>
+    <pre id="log" aria-live="polite"></pre>
+  </section>
+</main>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var busy = false;
+
+  function setBusy(v) {
+    busy = v;
+    var btns = document.querySelectorAll('button');
+    for (var i = 0; i < btns.length; i++) btns[i].disabled = v;
+  }
+
+  function log(text, kind) {
+    var line = document.createElement('div');
+    if (kind) line.className = kind;
+    line.textContent = '[' + new Date().toLocaleTimeString() + '] ' + text;
+    var box = $('log');
+    box.appendChild(line);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function api(action, data) {
+    var payload = Object.assign({ action: action, password: $('pw').value }, data || {});
+    return fetch('/api/admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (json) {
+        if (!res.ok) { var err = new Error(json.error || ('Server error ' + res.status)); err.status = res.status; throw err; }
+        return json;
+      });
+    });
+  }
+
+  function ago(iso) {
+    if (!iso) return 'abhi tak sync nahi hua';
+    var mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+    if (mins < 1) return 'abhi abhi';
+    if (mins < 60) return mins + ' minute pehle';
+    var hrs = Math.round(mins / 60);
+    if (hrs < 48) return hrs + ' ghante pehle';
+    return Math.round(hrs / 24) + ' din pehle';
+  }
+
+  var channels = [];
+
+  function render() {
+    var ul = $('channels');
+    ul.textContent = '';
+    $('empty').style.display = channels.length ? 'none' : 'block';
+    if (!channels.length) $('empty').textContent = 'Abhi koi teacher nahi hai. Upar se jodo.';
+    channels.forEach(function (c) {
+      var li = document.createElement('li');
+
+      var top = document.createElement('div');
+      top.className = 'ch-top';
+      var h = document.createElement('span');
+      h.className = 'handle';
+      h.textContent = c.handle;
+      var btns = document.createElement('span');
+      btns.className = 'actions';
+
+      var syncBtn = document.createElement('button');
+      syncBtn.type = 'button'; syncBtn.className = 'small'; syncBtn.textContent = 'Sync';
+      syncBtn.addEventListener('click', function () { syncOne(c.handle).then(reload); });
+
+      var togBtn = document.createElement('button');
+      togBtn.type = 'button'; togBtn.className = 'small quiet';
+      togBtn.textContent = c.active ? 'Pause karo' : 'Chalu karo';
+      togBtn.addEventListener('click', function () {
+        setBusy(true);
+        api('toggle', { handle: c.handle, active: !c.active })
+          .then(function () { log(c.handle + (c.active ? ' pause kiya' : ' chalu kiya'), 'dim'); })
+          .catch(function (e) { log(e.message, 'bad'); })
+          .then(function () { setBusy(false); return reload(); });
+      });
+      btns.appendChild(syncBtn);
+      if (c.sync_cursor) {
+        var restartBtn = document.createElement('button');
+        restartBtn.type = 'button'; restartBtn.className = 'small quiet'; restartBtn.textContent = 'Shuru se';
+        restartBtn.addEventListener('click', function () { syncOne(c.handle, true).then(reload); });
+        btns.appendChild(restartBtn);
+      }
+      btns.appendChild(togBtn);
+      top.appendChild(h); top.appendChild(btns);
+
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      var parts = [];
+      if (c.subjects) parts.push('subjects: ' + c.subjects);
+      if (c.class_levels) parts.push('class: ' + c.class_levels);
+      meta.textContent = parts.length ? parts.join('   ') : 'subject/class nahi diya';
+
+      var st = document.createElement('div');
+      var text = c.active ? (c.last_status || 'abhi tak sync nahi hua') : 'pause hai (sync me shaamil nahi)';
+      st.className = 'meta status ' + (!c.active ? 'paused' : /^FAILED|nahi mila/i.test(c.last_status || '') ? 'bad' : /^ok/.test(c.last_status || '') ? 'ok' : /^adhura/.test(c.last_status || '') ? 'paused' : '');
+      st.textContent = text + ' - ' + ago(c.last_synced_at);
+
+      li.appendChild(top); li.appendChild(meta); li.appendChild(st);
+      ul.appendChild(li);
+    });
+  }
+
+  function reload() {
+    return api('list').then(function (r) {
+      channels = r.channels || [];
+      try { sessionStorage.setItem('raftaar_pw', $('pw').value); } catch (e) {}
+      render();
+    }).catch(function (e) {
+      log(e.message, 'bad');
+      if (e.status === 401) { channels = []; render(); $('empty').style.display = 'block'; $('empty').textContent = 'Password galat hai.'; }
+    });
+  }
+
+  // One request handles up to ~1000 videos. Big channels need several requests, so we keep asking until done.
+  function syncOne(handle, restart) {
+    setBusy(true);
+    var step = 0, MAX_STEPS = 30;
+    function next(isRestart) {
+      step++;
+      log('Sync chal raha hai: ' + handle + (step > 1 ? ' (step ' + step + ')' : '') + ' - 30-60 second lag sakte hain...', 'warn');
+      return api('sync', { handle: handle, restart: !!isRestart }).then(function (r) {
+        (r.log || []).forEach(function (l) { log('  ' + l); });
+        if (!r.ok) { log('Dikkat: ' + handle + ' - ' + r.note, 'bad'); return false; }
+        if (r.done) { log('Ho gaya: ' + handle + ' - ' + r.note, 'ok'); return true; }
+        if (step >= MAX_STEPS) { log('Ruk gaya (' + handle + '): ' + r.note + ' - "Sync" dobara dabao.', 'warn'); return true; }
+        return next(false);
+      });
+    }
+    return next(restart).catch(function (e) {
+      log('Fail: ' + handle + ' - ' + e.message + ' (dobara "Sync" dabaoge to wahin se aage badhega)', 'bad');
+      return false;
+    }).then(function (ok) { setBusy(false); return ok; });
+  }
+
+  $('btnLoad').addEventListener('click', function () {
+    if (!$('pw').value) { log('Pehle password daalo.', 'bad'); return; }
+    setBusy(true);
+    reload().then(function () { setBusy(false); });
+  });
+
+  $('btnAdd').addEventListener('click', function () {
+    var handle = $('handle').value.trim();
+    if (!handle) { log('Channel ka @handle daalo.', 'bad'); return; }
+    if (!$('pw').value) { log('Pehle password daalo.', 'bad'); return; }
+    setBusy(true);
+    api('add', { handle: handle, subjects: $('subjects').value, class_levels: $('classes').value })
+      .then(function (r) {
+        log((r.updated ? 'List me tha, details update ki: ' : 'List me jod diya: ') + r.handle, 'dim');
+        $('handle').value = ''; $('subjects').value = ''; $('classes').value = '';
+        setBusy(false);
+        return syncOne(r.handle);
+      })
+      .catch(function (e) { log(e.message, 'bad'); setBusy(false); })
+      .then(reload);
+  });
+
+  $('btnAll').addEventListener('click', function () {
+    var active = channels.filter(function (c) { return c.active; });
+    if (!active.length) { log('Koi active channel nahi hai.', 'bad'); return; }
+    var chain = Promise.resolve();
+    var okCount = 0;
+    active.forEach(function (c) {
+      chain = chain.then(function () { return syncOne(c.handle).then(function (ok) { if (ok) okCount++; }); });
+    });
+    chain.then(function () { log('Sab khatam: ' + okCount + '/' + active.length + ' channels theek rahe.', okCount === active.length ? 'ok' : 'warn'); return reload(); });
+  });
+
+  try {
+    var saved = sessionStorage.getItem('raftaar_pw');
+    if (saved) { $('pw').value = saved; reload(); }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>

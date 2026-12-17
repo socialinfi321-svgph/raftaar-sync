@@ -4,6 +4,8 @@
  *
  *   GET  /api/status                       → which keys the server has (never the keys themselves)
  *   POST /api/gemini/v1beta/models/<m>:generateContent → Google Gemini
+ *   POST /api/learniq                      → your Vercel site's /api/learniq (saves to the real Supabase).
+ *                                            Supabase URL/key stay in Vercel; this computer only knows the site address.
  *
  * If .env has no key, a key typed in the app (header x-user-key) is used instead — for local testing only.
  * Only requests from this computer are served, unless ALLOW_LAN_API=1 (anyone on the network could use your key).
@@ -28,13 +30,14 @@ const readBody = req => new Promise((resolve, reject) => {
 export function apiProxy(env) {
   const geminiKey = (env.GEMINI_API_KEY || "").trim();
   const allowLan = env.ALLOW_LAN_API === "1";
+  const site = (env.LEARNIQ_SERVER_URL || "").trim().replace(/\/+$/, "");
 
   async function handle(req, res, next) {
     if (!req.url?.startsWith("/api/")) return next();
     if (!allowLan && !isLocal(req)) return send(res, 403, "API proxy sirf isi computer se chalta hai (doosre device se chalana ho to .env mein ALLOW_LAN_API=1).");
     try {
       if (req.method === "GET" && req.url === "/api/status") {
-        return send(res, 200, { gemini: !!geminiKey });
+        return send(res, 200, { gemini: !!geminiKey, supabase: /^https:\/\//.test(site) });
       }
       if (req.method !== "POST") return send(res, 405, "Method not allowed");
 
@@ -47,6 +50,9 @@ export function apiProxy(env) {
         if (!key) return send(res, 401, "Gemini API key missing: .env mein GEMINI_API_KEY daalo (ya app mein key paste karo).");
         url = GEMINI_BASE + path;
         headers["x-goog-api-key"] = key;
+      } else if (req.url === "/api/learniq") {
+        if (!/^https:\/\//.test(site)) return send(res, 400, { error: "learniq/.env mein LEARNIQ_SERVER_URL=https://TUMHARI-SITE.vercel.app daalo, phir npm run dev dobara chalao." });
+        url = `${site}/api/learniq`;
       } else return send(res, 404, "Unknown API route");
 
       const body = await readBody(req);

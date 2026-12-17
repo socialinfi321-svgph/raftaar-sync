@@ -1,0 +1,2 @@
+# The Learniq app runs on your computer (cd learniq && npm run dev). Vercel only needs index.html, api/ and lib/.
+learniq/

@@ -1,0 +1,61 @@
+# Learniq PDF Extractor
+
+Turns MCQ question-bank PDFs that already print **English and Hindi** into a question bank with Gemini.
+Everything is first saved in a local "fake Supabase" (IndexedDB in your browser). You review it, then one button
+sends it to the real Supabase.
+
+## How it works
+Pages are processed in parallel, under one shared limit:
+1. **Extract.** One call per page, sent with that page only. English and Hindi are copied exactly as printed.
+   **Nothing is translated by AI.** If a language is missing in the PDF, its fields stay empty and the question goes to Review.
+   A question cut off at the bottom of a page is read again from just those two pages.
+2. **Figures** are cropped from the same page at high resolution. If the options are graphs, all four are cropped
+   together with their (A)–(D) labels.
+3. **Blind solve.** One call per page, sent with the question, the options and the figure only.
+   The PDF page and the answer key are never sent.
+
+After all pages are done, the app goes through the questions in reading order (page → column → position):
+- The chapter heading is carried forward to every question. Numbering restarts in each chapter, so duplicates,
+  missing numbers and answer keys are handled **per chapter**.
+- **Repeated option text is cleaned by code, not AI.** "Fe / Fe" becomes "Fe". An English field holding
+  "Iron / लोहा" becomes "Iron", and "लोहा" goes to the Hindi field if that is empty. A Hindi field "Iron / लोहा"
+  next to English "Iron" becomes "लोहा". Only " / " with spaces around it is split, so 1/2 and km/h stay as they are.
+  The same cleaning runs again when you approve or edit a question.
+- A question is **saved only if the solver's answer equals the printed answer** and every check passes.
+  Everything else goes to **Review** with the reason. The answer is never changed automatically.
+
+## Sending to the real Supabase
+Question Bank → **Supabase mein bhejo**.
+
+`this app → /api/learniq on your computer → your Vercel site /api/learniq (../api/learniq.js) → Supabase`
+
+- The Supabase URL and service key stay in Vercel (`SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, already set for this repo).
+  The app only knows your site address, and you type the Vercel `ADMIN_PASSWORD`.
+- Only new or changed questions are sent. Every question has a fixed `source_key`, so sending again **updates** the
+  same row and never makes a copy. Questions still in Review are not sent.
+- **Diagrams are image files** in the Storage bucket `question-diagrams`. The row keeps only their URL
+  (`diagram_url`, `option_diagram_url`). There is no base64 in the table. An approved clean version is stored as
+  `diagram_svg` (SVG text) and `diagram_spec` (JSON). A re-cropped figure gets a new file name, so no old cached image is shown.
+- Deleting here does **not** delete in Supabase. After "Delete all" and a re-import, the same questions are sent as new rows.
+
+### One-time setup
+1. Supabase → SQL Editor → run [`supabase/schema.sql`](supabase/schema.sql). It creates or extends `public.questions`
+   and the Storage bucket. It is safe to run twice.
+2. Push this repo, so Vercel deploys `api/learniq.js`. The env vars it needs are already there.
+3. In `learniq/.env`, set `LEARNIQ_SERVER_URL=https://<your-site>.vercel.app`, then restart `npm run dev`.
+4. Press **Connection check** in the dialog. It shows a clear error if a column or the bucket is missing.
+
+## Run locally
+1. Install Node.js 20+.
+2. `cd learniq`, then `npm install`. Copy `.env.example` to `.env` and set `GEMINI_API_KEY=...` and `LEARNIQ_SERVER_URL=...`
+3. `npm run dev`, then open http://localhost:5173
+
+The browser never sees the Gemini key. It calls `/api/...` on the Vite server (`server/api-proxy.js`), which adds the key from `.env`.
+
+## Print / Download PDF
+The print page uses zero page margin, so Chrome prints no "localhost:5173" or date. If you still see them, turn off
+**More settings → Headers and footers** in the print dialog once. Chrome remembers that setting.
+
+## Figures (Review page and Edit dialog)
+- **Re-crop.** The PDF page is shown, and you drag a box around the figure.
+- **Make clean version.** Gemini redraws a simple graph or shape, which is shown next to the original and saved only after you approve it.

@@ -2,8 +2,8 @@
  * Learniq extraction pipeline — simple, fast, nothing changed behind your back.
  *
  * Per page, all pages in parallel under one shared limit (gemini.js):
- *   1. Extract + translate: ONE call with only that page. The printed language is copied exactly (printed_language
- *      says which one), the other language is translated in the same call.
+ *   1. Extract: ONE call with only that page. The PDF prints English AND Hindi; both are copied exactly as printed.
+ *      Nothing is translated by AI. A language missing in the PDF stays empty and the question goes to Review.
  *      A question cut off at the bottom is read again from just those two pages.
  *   2. Figures are cropped from that same page at high resolution.
  *   3. Blind solve: ONE call per page with question + options + figure only (no PDF, no answer key). It starts as soon
@@ -12,6 +12,7 @@
  *   - the chapter heading is carried forward to every question; numbers restart per chapter, so de-duplication,
  *     missing-number checks and answer-key matching are done PER CHAPTER
  *   - a question is saved only if the solver agrees with the printed answer AND every code check passes.
+ *   - options printed twice ("Fe / Fe", or "Iron / लोहा" in the English field) are cleaned by code (fixRepeats).
  *     Everything else goes to Review with the reason. The answer is never changed automatically.
  *
  * Progress is checkpointed per page in db.runs: a run stopped by the daily quota, a lost connection or a closed tab
@@ -54,29 +55,21 @@ const SOLVE_SCHEMA = obj({
   answers: { type: "ARRAY", items: obj({ index: INT, answer: { type: "STRING", enum: ["A", "B", "C", "D"] }, solution_en: STR, solution_hi: STR }, ["index", "answer", "solution_en", "solution_hi"]) }
 }, ["answers"]);
 
-const TRANSLATE_SCHEMA = obj({
-  items: { type: "ARRAY", items: obj({ index: INT, ...Object.fromEntries(TEXT_FIELDS.map(f => [f, STR])) }, ["index", ...TEXT_FIELDS]) }
-}, ["items"]);
-
 /* ------------------------------ prompts ----------------------------- */
-const GLOSSARY = `current = विद्युत धारा, potential difference = विभवांतर, resistance = प्रतिरोध, resistivity = प्रतिरोधकता, conductivity = चालकता, emf = विद्युत वाहक बल, internal resistance = आंतरिक प्रतिरोध, drift velocity = अनुगमन वेग, voltmeter = वोल्टमीटर, voltameter = वोल्टामीटर, ammeter = अमीटर, galvanometer = गैल्वेनोमीटर, adsorption = अधिशोषण, adsorbent = अधिशोषक, smelting = प्रगलन, depressant = अवनमक. A potential difference is "maintained" or "applied" (बनाए रखा / लगाया जाता है); it does not "flow".`;
-
 const PAGE_RULES = `
 You read a scanned MCQ question bank for Indian exams (NEET / JEE / CBSE, NCERT style).
 
-COPY WHAT IS PRINTED
-- printed_language: "en" if the question is printed only in English, "hi" if only in Hindi, "both" if in both.
-- Copy the printed language(s) EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). Sub/superscripts as Unicode (SiO₂, Fe³⁺, 10⁻³, m²). No LaTeX, no markdown, no option labels like "(A)" or "1." inside option text.
+COPY WHAT IS PRINTED — NEVER TRANSLATE
+- The PDF prints each question in English AND Hindi. Copy the English into the _en fields and the Hindi into the _hi fields, each EXACTLY as printed. Never translate, rewrite or fill one language from the other. If a language is really not printed for a question, leave its fields "".
+- printed_language: "both" if the question is printed in both languages, "en" if only in English, "hi" if only in Hindi.
+- An option printed as "English / Hindi" on one line: the English part goes only into _en, the Hindi part only into _hi. Never put both parts in one field and never write a part twice.
+- Copy EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). Sub/superscripts as Unicode (SiO₂, Fe³⁺, 10⁻³, m²). No LaTeX, no markdown, no option labels like "(A)" or "1." inside option text.
 - Chemical equations and reactions are TEXT, never a figure: write them in Unicode inside the question or option (e.g. 2H₂ + O₂ → 2H₂O, N₂ + 3H₂ ⇌ 2NH₃).
 - Never write your own comments, reasoning or notes (such as "Wait, let's look") in any field.
 
-TRANSLATE WHAT IS NOT PRINTED
-- Fill the other language's fields with a natural, exam-standard translation (NCERT Hindi / standard English). Translate the meaning, not word by word. Numbers, variables, Greek letters, units, formulae and equations identical in both languages; digits 0–9 also in Hindi. Complete Hindi words, never a space inside a word.
-- Terms: ${GLOSSARY}
-
 STRUCTURE
 - question_number: the printed number, e.g. "23". column: 1 = left or single column, 2 = right column. y: top of the question on a 0–1000 scale of its page.
-- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", running page headers or footers): text exactly as printed, its y, name_en and name_hi (the chapter name in English and in NCERT Hindi).
+- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", running page headers or footers): text exactly as printed, its y, name_en and name_hi (the chapter name in English and in Hindi as printed; "" if that language is not printed).
 - chapter_heading (per question and per answer-key entry): the text of the chapter heading printed ABOVE it on this page, or "" if no chapter heading is printed above it on this page.
 - starts_with_continuation: true if the top of the first page only continues a question from the page before. Do not return that text as a question.
 - continues_on_next_page: true if the question or its options are cut off at the bottom of the page.
@@ -91,15 +84,6 @@ FIGURES
 const SOLVE_RULES = `
 Solve each MCQ above yourself. You get only the question, its four options and, where given, its figure. Work it out from first principles (physics / chemistry / maths / biology) and only then choose.
 For each question return: index, answer (A/B/C/D), solution_en (1–2 short lines: the key formula or fact and the result) and solution_hi (the same in natural NCERT Hindi, digits 0–9).`;
-
-const TRANSLATE_RULES = `
-Translate MCQs for an Indian (CBSE/NCERT, NEET/JEE) question bank.
-- A field that already has text is VERIFIED: return it unchanged.
-- Fill every empty _en or _hi field: natural, academically correct exam Hindi (NCERT style) or English. Translate the meaning, not word by word.
-- Terms: ${GLOSSARY}
-- Keep numbers, variables, Greek letters, units, formulae and signs identical in both languages. Digits 0–9, not Devanagari digits. Never a space inside a Hindi word.
-- solution_short_en / solution_short_hi: 1–2 lines explaining why correct_option is right.
-- Output only the text. No comments, notes or reasoning in any field.`;
 
 /* ------------------------------ helpers ----------------------------- */
 const DEV_DIGITS = "०१२३४५६७८९";
@@ -118,6 +102,36 @@ const CHATTER = /\b(wait|let'?s (look|check|see|re-?\w+)|let me|on second though
 const normOpt = s => clean(s).toLowerCase().replace(/[\s.,;:()'"`]/g, "");
 const numbersIn = s => (String(s || "").replace(/[०-९]/g, d => DEV_DIGITS.indexOf(d)).match(/\d+(?:\.\d+)?/g) || []).sort().join(",");
 const HAS_DEV = /[ऀ-ॿ]/;
+// Repeated option text, fixed by code (no AI). Splits on " / " with spaces around it, so 1/2, km/h, x/y are left alone.
+const splitSlash = s => String(s ?? "").split(/\s+\/\s+/).map(p => p.trim()).filter(Boolean);
+const dedupeParts = s => {
+  const parts = splitSlash(s);
+  if (parts.length < 2) return String(s ?? "");
+  const seen = new Set();
+  return parts.filter(p => { const k = normOpt(p) || p; if (seen.has(k)) return false; seen.add(k); return true; }).join(" / ");
+};
+// "Fe / Fe" → "Fe". English field "Iron / लोहा" → "Iron" (and "लोहा" goes to an EMPTY Hindi field).
+// Hindi field "Iron / लोहा" with English "Iron" → "लोहा". Returns a new object.
+export function fixRepeats(row) {
+  const q = { ...row };
+  for (const k of ["a", "b", "c", "d"]) {
+    const E = `option_${k}_en`, H = `option_${k}_hi`;
+    let en = dedupeParts(q[E]), hi = dedupeParts(q[H]);
+    const ep = splitSlash(en);
+    if (ep.length > 1 && ep.some(p => HAS_DEV.test(p)) && ep.some(p => !HAS_DEV.test(p))) {
+      en = ep.filter(p => !HAS_DEV.test(p)).join(" / ");
+      if (!hi) hi = ep.filter(p => HAS_DEV.test(p)).join(" / ");
+    }
+    const hp = splitSlash(hi);
+    if (hp.length > 1 && en) {
+      const kept = hp.filter(p => normOpt(p) !== normOpt(en));
+      if (kept.length) hi = kept.join(" / ");
+    }
+    if (q[E] !== undefined || en) q[E] = en;
+    if (q[H] !== undefined || hi) q[H] = hi;
+  }
+  return q;
+}
 const UNIT_WORDS = /\b(ohms?|volts?|amperes?|amps?|watts?|joules?|kelvin|met(er|re)s?|seconds?|coulombs?|tesla|weber|henry|farad|hertz|newtons?|pascal|mho|siemens|figure)\b/gi;
 const hasWords = s => /[A-Za-z]{4,}/.test(String(s || "").replace(UNIT_WORDS, ""));
 const PAIRS = [["question_text_en", "question_text_hi"], ...["a", "b", "c", "d"].map(k => [`option_${k}_en`, `option_${k}_hi`])];
@@ -156,7 +170,7 @@ function normalize(r, page, span = 1) {
   q.options_are_figures = !!r.options_are_figures && validBox(r.options_box);
   q.options_box = q.options_are_figures ? r.options_box : [];
   q.diagram = ""; q.option_diagram = "";
-  return q;
+  return fixRepeats(q);
 }
 
 // Checks that need no AI. Each one sends the question to Review.
@@ -179,7 +193,7 @@ function codeChecks(q) {
   if (q.options_are_figures && !q.option_diagram) issues.push("Options figure the par crop nahi hue");
   if (MENTIONS_EQUATION.test(text) && !HAS_EQUATION.test(text) && !q.diagram) issues.push("Question mein equation ka zikr hai par equation text mein nahi hai");
   const left = untranslatedFields(q);
-  if (left.length) issues.push(`Translation adhoora (${left.join(", ")})`);
+  if (left.length) issues.push(`English/Hindi text PDF se poora nahi mila (${left.join(", ")})`);
   const bad = PAIRS.filter(([e, h]) => q[e] && q[h] && numbersIn(q[e]) !== numbersIn(q[h])).map(([e]) => e.replace("_en", ""));
   if (bad.length) issues.push(`Hindi aur English mein numbers alag hain (${bad.join(", ")})`);
   return issues;
@@ -297,7 +311,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
   let pagesDone = state.pages.filter(st => st?.done && (st.failed || st.solved)).length;
   const tick = () => {
     state.progressText = `${pagesDone}/${pageCount} pages ho chuke`;
-    progress({ label: `Pages: extract + translate + solve`, done: pagesDone, total: pageCount });
+    progress({ label: `Pages: extract + solve`, done: pagesDone, total: pageCount });
   };
   const processPage = async p => {
     const st = state.pages[p] ||= { done: false };
@@ -445,7 +459,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     const row = { ...emptyQuestion, subject, chapter_name_en: c?.name_en || fallbackName, chapter_name_hi: c?.name_hi || meta.chapterHi || fallbackName, created_at: now };
     TEXT_FIELDS.forEach(f => { row[f] = clean(q[f]); });
     row.exam_year = q.exam_year; row.correct_option = q.correct_option || "";
-    return { ...row, import_id: importId, seq: q.seq, question_number: q.question_number || "", page: q.page + 1, printed_lang: q.printed_lang,
+    return { ...fixRepeats(row), source_key: crypto.randomUUID(), import_id: importId, seq: q.seq, question_number: q.question_number || "", page: q.page + 1, printed_lang: q.printed_lang,
       diagram: q.diagram || "", option_diagram: q.option_diagram || "", diagram_spec: "", diagram_svg: "" };
   };
   const elapsedMs = (state.elapsedMs || 0) + (performance.now() - started);
@@ -489,24 +503,13 @@ export async function listRuns() {
 export const discardRun = id => db.runs.delete(id);
 
 /* ======================= ADMIN: approve a held question ======================= */
-// answer = the answer the admin chose; edits = fields the admin changed (text, diagram…).
-// If the admin changed printed text, or a text field is empty, one translate call fills the other language.
-export async function approvePending({ item, answer, edits = {}, key, model = DEFAULT_MODEL }) {
+// answer = the answer the admin chose; edits = fields the admin changed (text, diagram…). No AI call:
+// what the admin typed is saved as it is (only repeated option text is cleaned).
+export async function approvePending({ item, answer, edits = {} }) {
   const d = item.data;
-  const q = { ...d, ...edits, correct_option: answer };
-  const editedSource = Object.keys(edits).some(f => (item.locked || []).includes(f) && edits[f] !== d[f]);
-  const empty = TEXT_FIELDS.filter(f => !clean(q[f]));
-  if (editedSource || empty.length) {
-    resetLimiter(); // a stopped run must not block the admin
-    const locked = (item.locked || SRC_FIELDS).filter(f => clean(q[f]));
-    if (editedSource) TEXT_FIELDS.forEach(f => { if (!locked.includes(f)) q[f] = ""; });
-    const payload = [{ index: 0, correct_option: answer, ...Object.fromEntries(TEXT_FIELDS.map(f => [f, q[f] || ""])) }];
-    const out = await callGemini({ key, model, parts: [{ text: `Subject: ${d.subject}. Chapter: ${d.chapter_name_en} / ${d.chapter_name_hi}.\nQUESTIONS (JSON):\n${JSON.stringify(payload)}\n${TRANSLATE_RULES}` }], schema: TRANSLATE_SCHEMA, thinking: "off" });
-    const it = out.items?.[0];
-    if (it) TEXT_FIELDS.forEach(f => { if (!clean(q[f])) q[f] = clean(it[f]); }); // only empty fields; typed text stays
-  }
-  const row = { ...d, ...Object.fromEntries(Object.entries(q).filter(([f]) => f in d || TEXT_FIELDS.includes(f))), correct_option: answer, created_at: new Date().toISOString() };
+  const row = fixRepeats({ ...d, ...edits, correct_option: answer, created_at: new Date().toISOString() });
   delete row.id;
+  if (!row.source_key) row.source_key = crypto.randomUUID();
   const id = await db.questions.add(row);
   await db.pending_questions.delete(item.id);
   const im = await db.imports.get(item.import_id);

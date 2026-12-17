@@ -204,3 +204,6 @@
 .ok-cell{color:#11733d;font-weight:700}.warn-cell{color:#b3261e;font-weight:700}
 .report-note.bad-note{color:#b3261e}
 .report-head small{color:#65717e;font-size:11px}
+.pdf-modal .ok-note{margin:0;font-size:12px;color:#11733d;background:#f0faf4;border-radius:7px;padding:9px 11px}
+.pdf-modal .bad-note{margin:0;font-size:12px;color:#b3261e;background:#fff3f2;border-radius:7px;padding:9px 11px;word-break:break-word}
+.pdf-modal .dt-actions{justify-content:flex-end;align-items:center}
