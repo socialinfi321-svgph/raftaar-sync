@@ -1,0 +1,515 @@
+/*
+ * Learniq extraction pipeline — simple, fast, nothing changed behind your back.
+ *
+ * Per page, all pages in parallel under one shared limit (gemini.js):
+ *   1. Extract + translate: ONE call with only that page. The printed language is copied exactly (printed_language
+ *      says which one), the other language is translated in the same call.
+ *      A question cut off at the bottom is read again from just those two pages.
+ *   2. Figures are cropped from that same page at high resolution.
+ *   3. Blind solve: ONE call per page with question + options + figure only (no PDF, no answer key). It starts as soon
+ *      as the page is extracted.
+ * Then, in reading order (page → column → position):
+ *   - the chapter heading is carried forward to every question; numbers restart per chapter, so de-duplication,
+ *     missing-number checks and answer-key matching are done PER CHAPTER
+ *   - a question is saved only if the solver agrees with the printed answer AND every code check passes.
+ *     Everything else goes to Review with the reason. The answer is never changed automatically.
+ *
+ * Progress is checkpointed per page in db.runs: a run stopped by the daily quota, a lost connection or a closed tab
+ * resumes where it stopped (runPipeline({ runId })).
+ */
+import { db, emptyQuestion } from "./db.js";
+import { callGemini, runPool, resetLimiter, stopAll, limiterStats, limits, FatalError } from "./gemini.js";
+import { openPdf } from "./pdf.js";
+
+export const DEFAULT_MODEL = "gemini-2.5-flash";
+export const RETIRED_MODELS = ["gemini-2.5-pro"]; // closed to new API users
+const PAGE_TRIES = 3;    // first try + 2 retries for a failed page
+const SOLVE_BATCH = 20;
+
+/* ------------------------------ fields ------------------------------ */
+export const SRC_FIELDS = ["question_text_en","question_text_hi","option_a_en","option_a_hi","option_b_en","option_b_hi","option_c_en","option_c_hi","option_d_en","option_d_hi"];
+const TEXT_FIELDS = [...SRC_FIELDS, "solution_short_en", "solution_short_hi"];
+const LANG_FIELDS = { en: SRC_FIELDS.filter(f => f.endsWith("_en")), hi: SRC_FIELDS.filter(f => f.endsWith("_hi")) };
+const lockedFor = lang => (lang === "both" ? SRC_FIELDS : LANG_FIELDS[lang] || LANG_FIELDS.en);
+const STR = { type: "STRING" }, INT = { type: "INTEGER" }, BOOL = { type: "BOOLEAN" }, BOX = { type: "ARRAY", items: INT };
+const obj = (properties, order) => ({ type: "OBJECT", properties, required: order, propertyOrdering: order });
+
+/* ------------------------------ schemas ----------------------------- */
+const ITEM_ORDER = ["question_number", "column", "y", "chapter_heading", "printed_language", ...SRC_FIELDS, "printed_answer", "exam_year",
+  "continues_on_next_page", "has_figure", "figure_page", "figure_box", "options_are_figures", "options_box"];
+const PAGE_ITEM = obj({
+  question_number: STR, column: INT, y: INT, chapter_heading: STR, printed_language: { type: "STRING", enum: ["en", "hi", "both"] },
+  ...Object.fromEntries(SRC_FIELDS.map(f => [f, STR])), printed_answer: STR, exam_year: STR,
+  continues_on_next_page: BOOL, has_figure: BOOL, figure_page: INT, figure_box: BOX, options_are_figures: BOOL, options_box: BOX
+}, ITEM_ORDER);
+const PAGE_SCHEMA = obj({
+  subject: { type: "STRING", enum: ["Physics", "Chemistry", "Mathematics", "Biology", "Other"] },
+  starts_with_continuation: BOOL,
+  chapter_headings: { type: "ARRAY", items: obj({ text: STR, y: INT, name_en: STR, name_hi: STR }, ["text", "y", "name_en", "name_hi"]) },
+  questions: { type: "ARRAY", items: PAGE_ITEM },
+  answer_key: { type: "ARRAY", items: obj({ question_number: STR, answer: STR, chapter_heading: STR }, ["question_number", "answer", "chapter_heading"]) }
+}, ["subject", "starts_with_continuation", "chapter_headings", "questions", "answer_key"]);
+
+const SOLVE_SCHEMA = obj({
+  answers: { type: "ARRAY", items: obj({ index: INT, answer: { type: "STRING", enum: ["A", "B", "C", "D"] }, solution_en: STR, solution_hi: STR }, ["index", "answer", "solution_en", "solution_hi"]) }
+}, ["answers"]);
+
+const TRANSLATE_SCHEMA = obj({
+  items: { type: "ARRAY", items: obj({ index: INT, ...Object.fromEntries(TEXT_FIELDS.map(f => [f, STR])) }, ["index", ...TEXT_FIELDS]) }
+}, ["items"]);
+
+/* ------------------------------ prompts ----------------------------- */
+const GLOSSARY = `current = विद्युत धारा, potential difference = विभवांतर, resistance = प्रतिरोध, resistivity = प्रतिरोधकता, conductivity = चालकता, emf = विद्युत वाहक बल, internal resistance = आंतरिक प्रतिरोध, drift velocity = अनुगमन वेग, voltmeter = वोल्टमीटर, voltameter = वोल्टामीटर, ammeter = अमीटर, galvanometer = गैल्वेनोमीटर, adsorption = अधिशोषण, adsorbent = अधिशोषक, smelting = प्रगलन, depressant = अवनमक. A potential difference is "maintained" or "applied" (बनाए रखा / लगाया जाता है); it does not "flow".`;
+
+const PAGE_RULES = `
+You read a scanned MCQ question bank for Indian exams (NEET / JEE / CBSE, NCERT style).
+
+COPY WHAT IS PRINTED
+- printed_language: "en" if the question is printed only in English, "hi" if only in Hindi, "both" if in both.
+- Copy the printed language(s) EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). Sub/superscripts as Unicode (SiO₂, Fe³⁺, 10⁻³, m²). No LaTeX, no markdown, no option labels like "(A)" or "1." inside option text.
+- Chemical equations and reactions are TEXT, never a figure: write them in Unicode inside the question or option (e.g. 2H₂ + O₂ → 2H₂O, N₂ + 3H₂ ⇌ 2NH₃).
+- Never write your own comments, reasoning or notes (such as "Wait, let's look") in any field.
+
+TRANSLATE WHAT IS NOT PRINTED
+- Fill the other language's fields with a natural, exam-standard translation (NCERT Hindi / standard English). Translate the meaning, not word by word. Numbers, variables, Greek letters, units, formulae and equations identical in both languages; digits 0–9 also in Hindi. Complete Hindi words, never a space inside a word.
+- Terms: ${GLOSSARY}
+
+STRUCTURE
+- question_number: the printed number, e.g. "23". column: 1 = left or single column, 2 = right column. y: top of the question on a 0–1000 scale of its page.
+- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", running page headers or footers): text exactly as printed, its y, name_en and name_hi (the chapter name in English and in NCERT Hindi).
+- chapter_heading (per question and per answer-key entry): the text of the chapter heading printed ABOVE it on this page, or "" if no chapter heading is printed above it on this page.
+- starts_with_continuation: true if the top of the first page only continues a question from the page before. Do not return that text as a question.
+- continues_on_next_page: true if the question or its options are cut off at the bottom of the page.
+- printed_answer: the answer printed with the question (A/B/C/D; convert 1/2/3/4 or a/b/c/d), else "".
+- answer_key: every entry of an answer-key table or list printed on the page (question number → A/B/C/D), else [].
+- exam_year: the exam/year tag printed with the question, e.g. "NEET 2019", else "".
+
+FIGURES
+- has_figure: true if the question has a figure, circuit, graph, structure or drawn table. figure_page: the page it is on (1 = first page given). figure_box: [ymin, xmin, ymax, xmax] on a 0–1000 scale of that page, around the figure only (not the question text); [] if none.
+- options_are_figures: true if the four options are pictures or graphs. options_box: ONE box around all four option pictures INCLUDING their (A)–(D) labels, on the same page as figure_page; [] otherwise. Then the option text fields hold only "Figure (A)" … "Figure (D)" / "चित्र (A)" … "चित्र (D)".`;
+
+const SOLVE_RULES = `
+Solve each MCQ above yourself. You get only the question, its four options and, where given, its figure. Work it out from first principles (physics / chemistry / maths / biology) and only then choose.
+For each question return: index, answer (A/B/C/D), solution_en (1–2 short lines: the key formula or fact and the result) and solution_hi (the same in natural NCERT Hindi, digits 0–9).`;
+
+const TRANSLATE_RULES = `
+Translate MCQs for an Indian (CBSE/NCERT, NEET/JEE) question bank.
+- A field that already has text is VERIFIED: return it unchanged.
+- Fill every empty _en or _hi field: natural, academically correct exam Hindi (NCERT style) or English. Translate the meaning, not word by word.
+- Terms: ${GLOSSARY}
+- Keep numbers, variables, Greek letters, units, formulae and signs identical in both languages. Digits 0–9, not Devanagari digits. Never a space inside a Hindi word.
+- solution_short_en / solution_short_hi: 1–2 lines explaining why correct_option is right.
+- Output only the text. No comments, notes or reasoning in any field.`;
+
+/* ------------------------------ helpers ----------------------------- */
+const DEV_DIGITS = "०१२३४५६७८९";
+const clean = s => String(s ?? "").normalize("NFC").replace(/[​﻿]/g, "").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
+const qNum = q => { const m = String(q.question_number ?? "").match(/\d+/); return m ? parseInt(m[0], 10) : null; };
+const ABCD = s => { const m = String(s || "").toUpperCase().match(/[ABCD1-4]/); return m ? ("ABCD"["1234".indexOf(m[0])] || m[0]) : ""; };
+const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
+const short = err => String(err?.message || err).slice(0, 140);
+const chunksOf = (list, n) => { const out = []; for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n)); return out; };
+const pdfPart = data => ({ inline_data: { mime_type: "application/pdf", data } });
+const imgPart = url => ({ inline_data: { mime_type: url.slice(5, url.indexOf(";")) || "image/jpeg", data: url.split(",")[1] } });
+const filled = q => SRC_FIELDS.filter(f => q[f]).length;
+const validBox = b => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite);
+
+const CHATTER = /\b(wait|let'?s (look|check|see|re-?\w+)|let me|on second thought|hmm+|i think|re-?check(ing)?|looking closely|actually, (the|let|i))\b/i;
+const normOpt = s => clean(s).toLowerCase().replace(/[\s.,;:()'"`]/g, "");
+const numbersIn = s => (String(s || "").replace(/[०-९]/g, d => DEV_DIGITS.indexOf(d)).match(/\d+(?:\.\d+)?/g) || []).sort().join(",");
+const HAS_DEV = /[ऀ-ॿ]/;
+const UNIT_WORDS = /\b(ohms?|volts?|amperes?|amps?|watts?|joules?|kelvin|met(er|re)s?|seconds?|coulombs?|tesla|weber|henry|farad|hertz|newtons?|pascal|mho|siemens|figure)\b/gi;
+const hasWords = s => /[A-Za-z]{4,}/.test(String(s || "").replace(UNIT_WORDS, ""));
+const PAIRS = [["question_text_en", "question_text_hi"], ...["a", "b", "c", "d"].map(k => [`option_${k}_en`, `option_${k}_hi`])];
+// the question talks about a figure / graph / circuit that must be shown
+const MENTIONS_FIGURE = /\b(graph|figure|fig\.|diagram|as shown|shown (below|above|in))\b|following (circuit|figure|graph|diagram|structure|arrangement)|(चित्र|ग्राफ|आरेख|आलेख)/i;
+// the question points to an equation that must be printed in it
+const MENTIONS_EQUATION = /\b(following|given|above|below) (chemical )?(equations?|reactions?)\b|निम्न(लिखित)? (समीकरण|अभिक्रिया)|दी गई (समीकरण|अभिक्रिया)/i;
+const HAS_EQUATION = /→|⇌|⟶|⇄|->|=/;
+const normChapter = s => clean(s).toLowerCase().replace(/^(chapter|unit|ch\.?|अध्याय|इकाई)\s*[\divxl]*\s*[:.\-–]?\s*/i, "").replace(/[^a-z0-9ऀ-ॿ]+/g, "");
+
+function untranslatedFields(q) {
+  return PAIRS.flatMap(([e, h]) => {
+    const E = q[e] || "", H = q[h] || "";
+    if (hasWords(E) && !HAS_DEV.test(H)) return [h];
+    if (/[ऀ-ॿ]{3,}/.test(H) && !/[A-Za-z]/.test(E)) return [e];
+    return [];
+  });
+}
+const sourceView = q => {
+  const l = q.printed_lang === "hi" ? "hi" : "en";
+  const t = f => q[`${f}_${l}`] || q[`${f}_${l === "en" ? "hi" : "en"}`] || "";
+  return { question: t("question_text"), A: t("option_a"), B: t("option_b"), C: t("option_c"), D: t("option_d") };
+};
+
+// Model output → our question object. page = first page of the call, span = pages in that call (1 or 2).
+function normalize(r, page, span = 1) {
+  const q = { question_number: clean(r.question_number), page, column: Number(r.column) === 2 ? 2 : 1, y: clamp(Number(r.y) || 0, 0, 1000), chapter_heading: clean(r.chapter_heading) };
+  SRC_FIELDS.forEach(f => { q[f] = clean(r[f]); });
+  q.printed_lang = ["en", "hi", "both"].includes(r.printed_language) ? r.printed_language : (q.question_text_en ? "en" : "hi");
+  q.printed_answer = ABCD(r.printed_answer);
+  q.exam_year = clean(r.exam_year);
+  q.cont = !!r.continues_on_next_page;
+  q.figure_page = page + clamp((Number(r.figure_page) || 1) - 1, 0, span - 1);
+  q.has_figure = !!r.has_figure && validBox(r.figure_box);
+  q.figure_box = q.has_figure ? r.figure_box : [];
+  q.options_are_figures = !!r.options_are_figures && validBox(r.options_box);
+  q.options_box = q.options_are_figures ? r.options_box : [];
+  q.diagram = ""; q.option_diagram = "";
+  return q;
+}
+
+// Checks that need no AI. Each one sends the question to Review.
+function codeChecks(q) {
+  const issues = [];
+  const optsOf = l => ["a", "b", "c", "d"].map(k => normOpt(q[`option_${k}_${l}`]));
+  if (!q.option_diagram) {
+    for (const l of ["en", "hi"]) {
+      const o = optsOf(l);
+      if (o.some(x => !x)) { issues.push(`Koi option khali hai (${l === "en" ? "English" : "Hindi"})`); break; }
+    }
+    const src = optsOf(q.printed_lang === "hi" ? "hi" : "en").filter(Boolean);
+    if (new Set(src).size < src.length) issues.push("Do options bilkul same hain");
+  }
+  if (!q.question_text_en || !q.question_text_hi) issues.push("Question ka text ek language mein khali hai");
+  if (SRC_FIELDS.some(f => CHATTER.test(q[f] || ""))) issues.push("Question/option mein model ka apna text mila (jaise \"Wait, let's look…\")");
+  const text = SRC_FIELDS.map(f => q[f]).join(" ");
+  if (q.has_figure && !q.diagram) issues.push("Figure tha par crop nahi hua");
+  else if (!q.diagram && !q.option_diagram && MENTIONS_FIGURE.test(text)) issues.push("Question mein figure/graph ka zikr hai par figure nahi mila");
+  if (q.options_are_figures && !q.option_diagram) issues.push("Options figure the par crop nahi hue");
+  if (MENTIONS_EQUATION.test(text) && !HAS_EQUATION.test(text) && !q.diagram) issues.push("Question mein equation ka zikr hai par equation text mein nahi hai");
+  const left = untranslatedFields(q);
+  if (left.length) issues.push(`Translation adhoora (${left.join(", ")})`);
+  const bad = PAIRS.filter(([e, h]) => q[e] && q[h] && numbersIn(q[e]) !== numbersIn(q[h])).map(([e]) => e.replace("_en", ""));
+  if (bad.length) issues.push(`Hindi aur English mein numbers alag hain (${bad.join(", ")})`);
+  return issues;
+}
+
+/* ================================ PIPELINE ================================ */
+function makeSaver(runId, state) {
+  let timer = null, chain = Promise.resolve();
+  const write = () => (chain = chain.then(() => db.runs.update(runId, {
+    state, stage: state.stage, progress_text: state.progressText || "", updated_at: new Date().toISOString()
+  })).catch(e => console.warn("checkpoint fail", e)));
+  return {
+    soon() { if (!timer) timer = setTimeout(() => { timer = null; write(); }, 2000); },
+    async now() { clearTimeout(timer); timer = null; await write(); }
+  };
+}
+const runFile = run => (run.file_blob instanceof File ? run.file_blob : new File([run.file_blob], run.file_name, { type: "application/pdf" }));
+
+/**
+ * Start a new run (file) or resume a stopped one (runId). The model and key come from the current settings, so a
+ * run stopped by one model's daily quota can resume with another model. On a stop: err.resumable = true, err.runId.
+ */
+export async function runPipeline({ file, runId, key, model, meta = {}, log, progress }) {
+  resetLimiter();
+  let run;
+  if (runId) {
+    run = await db.runs.get(runId);
+    if (!run) throw new Error("Yeh run ab maujood nahi hai.");
+    file = runFile(run);
+    log(`Resume: ${run.file_name} · ${run.progress_text || ""} · aage se shuru…`);
+  } else {
+    const now = new Date().toISOString();
+    runId = await db.runs.add({ file_name: file.name, file_size: file.size, file_blob: file, status: "running", stage: "pages", progress_text: "", state: { stage: "pages", meta, pages: [], elapsedMs: 0, apiCalls: 0 }, error: "", created_at: now, updated_at: now });
+    run = await db.runs.get(runId);
+  }
+  await db.runs.update(runId, { status: "running", error: "" });
+  const state = run.state;
+  const saver = makeSaver(runId, state);
+  const started = performance.now();
+  const keepTime = () => { state.elapsedMs = (state.elapsedMs || 0) + (performance.now() - started); state.apiCalls = (state.apiCalls || 0) + limiterStats().calls; };
+  try {
+    return await pipelineBody({ file, runId, key, model: model || DEFAULT_MODEL, log, progress, state, saver, started });
+  } catch (err) {
+    if (err.fatal) stopAll(err);
+    keepTime();
+    await saver.now();
+    await db.runs.update(runId, { status: "paused", error: err.message, updated_at: new Date().toISOString() });
+    log(`⏸ Run ruka: ${err.message} · ab tak ka kaam save hai — "Resume" se wahi se chalega.`);
+    err.runId = runId; err.resumable = true;
+    throw err;
+  }
+}
+
+async function pipelineBody({ file, runId, key, model, log, progress, state, saver, started }) {
+  const pdf = await openPdf(new Uint8Array(await file.arrayBuffer()));
+  const pageCount = pdf.pageCount;
+  const meta = state.meta || {};
+  const hint = meta.subject ? `Subject: ${meta.subject}.` : "";
+  state.pages ||= [];
+
+  // one Gemini call; a model this key cannot use stops the run (choose another model, then Resume)
+  const ask = async (parts, schema, thinking = "off", temperature = 0.1) => {
+    try { return await callGemini({ key, model, parts, schema, thinking, temperature }); }
+    catch (err) {
+      if (!err.fatal && (err.status === 404 || /no longer available|not found|not supported|limit: 0\b/i.test(err.message)))
+        throw new FatalError(`Model "${model}" is key par available nahi (${short(err)}). Settings mein doosra model likho aur Resume karo.`, "model");
+      throw err;
+    }
+  };
+  const cropFigures = async q => {
+    const at = async (page, box) => { try { return await pdf.crop(page, box); } catch (err) { log(`Q${q.question_number}: crop fail (${short(err)})`); return ""; } };
+    if (q.has_figure) q.diagram = await at(q.figure_page, q.figure_box);
+    if (q.options_are_figures) {
+      q.option_diagram = await at(q.figure_page, q.options_box);
+      ["a", "b", "c", "d"].forEach(k => { const L = k.toUpperCase(); q[`option_${k}_en`] ||= `Figure (${L})`; q[`option_${k}_hi`] ||= `चित्र (${L})`; });
+    }
+  };
+
+  /* ---- solve: question + options + figure only; never the PDF or its answer key ---- */
+  const solve = async (list, label) => {
+    for (const batch of chunksOf(list, SOLVE_BATCH)) {
+      const payload = batch.map((q, i) => ({ index: i, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q) }));
+      const figs = batch.flatMap((q, i) => [
+        ...(q.diagram ? [{ text: `FIGURE for index ${i}:` }, imgPart(q.diagram)] : []),
+        ...(q.option_diagram ? [{ text: `OPTION FIGURES (A)–(D) for index ${i}:` }, imgPart(q.option_diagram)] : [])
+      ]);
+      let r = null;
+      for (let t = 1; t <= 2 && !r; t++) {
+        try { r = await ask([{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: SOLVE_RULES }], SOLVE_SCHEMA, "low"); }
+        catch (err) { if (err.fatal) throw err; log(`Solve fail (${label}, try ${t}): ${short(err)}`); }
+      }
+      (r?.answers || []).forEach(a => {
+        const q = batch[Number(a.index)], ans = ABCD(a.answer);
+        if (q && ans) q.ai = { answer: ans, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
+      });
+    }
+  };
+
+  /* ---- a question cut off at the bottom: read again from just those two pages ---- */
+  const joinAcrossPages = async (q, p) => {
+    const parts = [{ text: `PAGES ${p + 1}–${p + 2} of ${pageCount}:` }, pdfPart(await pdf.chunk(p, p + 2)),
+      { text: `TASK: Question ${q.question_number} starts on the first page and continues on the second page. Return ONLY that question, complete (text, all four options, printed answer, figure). Ignore every other question.\n${hint}\n${PAGE_RULES}` }];
+    try {
+      const out = await ask(parts, PAGE_SCHEMA);
+      const r = (out.questions || []).find(x => qNum(x) === qNum(q)) || (out.questions?.length === 1 ? out.questions[0] : null);
+      if (!r) { q.contFail = "Agle page se poora question nahi mila"; return; }
+      const full = normalize(r, p, 2);
+      [...SRC_FIELDS, "printed_lang", "exam_year", "figure_page", "has_figure", "figure_box", "options_are_figures", "options_box"].forEach(f => { q[f] = full[f]; });
+      q.printed_answer = full.printed_answer || q.printed_answer;
+      q.cont = false; q.joined = true;
+    } catch (err) { if (err.fatal) throw err; q.contFail = `Agle page wala hissa nahi jud paya (${short(err)})`; }
+  };
+
+  /* --------------------------- per page --------------------------- */
+  let pagesDone = state.pages.filter(st => st?.done && (st.failed || st.solved)).length;
+  const tick = () => {
+    state.progressText = `${pagesDone}/${pageCount} pages ho chuke`;
+    progress({ label: `Pages: extract + translate + solve`, done: pagesDone, total: pageCount });
+  };
+  const processPage = async p => {
+    const st = state.pages[p] ||= { done: false };
+    if (st.done && (st.failed || st.solved)) return;
+    if (!st.done) {
+      let out = null, lastErr = null;
+      for (let t = 1; t <= PAGE_TRIES && !out; t++) {
+        try {
+          out = await ask([{ text: `PAGE ${p + 1} of ${pageCount}:` }, pdfPart(await pdf.chunk(p, p + 1)),
+            { text: `TASK: Return every MCQ that STARTS on this page, in reading order.\n${hint}\n${PAGE_RULES}` }], PAGE_SCHEMA);
+        } catch (err) { if (err.fatal) throw err; lastErr = err; log(`Page ${p + 1}: try ${t}/${PAGE_TRIES} fail (${short(err)})`); }
+      }
+      if (!out) {
+        Object.assign(st, { done: true, failed: true, error: short(lastErr), questions: [], headings: [], keys: [] });
+        log(`✖ Page ${p + 1}: ${PAGE_TRIES} baar fail — report mein dikhega.`);
+        pagesDone++; tick(); saver.soon(); return;
+      }
+      const startsCont = !!out.starts_with_continuation;
+      const qs = (out.questions || []).map(r => normalize(r, p))
+        .filter(q => q.question_text_en || q.question_text_hi)
+        .filter(q => !(startsCont && !q.question_number && q.y < 150)); // the tail of the previous page's question
+      for (const q of qs.filter(q => q.cont && p + 1 < pageCount)) await joinAcrossPages(q, p);
+      for (const q of qs) await cropFigures(q);
+      Object.assign(st, {
+        done: true, failed: false, subject: out.subject || "", questions: qs,
+        headings: (out.chapter_headings || []).map(h => ({ text: clean(h.text), y: Number(h.y) || 0, name_en: clean(h.name_en), name_hi: clean(h.name_hi) })).filter(h => h.text || h.name_en),
+        keys: (out.answer_key || []).map(k => ({ n: qNum(k), answer: ABCD(k.answer), chapter_heading: clean(k.chapter_heading) })).filter(k => k.n != null && k.answer)
+      });
+      log(`Page ${p + 1}: ${qs.length} questions${st.keys.length ? ` · answer key: ${st.keys.length}` : ""}${st.headings.length ? ` · chapter: ${st.headings.map(h => h.name_en || h.text).join(", ")}` : ""}${qs.some(q => q.joined) ? " · agle page se joda" : ""}`);
+      saver.soon();
+    }
+    await solve(st.questions.filter(q => !q.ai), `page ${p + 1}`);
+    st.solved = true;
+    pagesDone++; tick(); saver.soon();
+  };
+  tick();
+  log(`${pageCount} pages · model: ${model} · ek saath ${limits().maxInFlight} calls · ${limits().rpm}/min`);
+  await runPool(Array.from({ length: pageCount }, (_, p) => p), limits().maxInFlight, processPage);
+
+  /* --------------------- chapters, in reading order --------------------- */
+  const chapters = new Map(); // key → { key, name_en, name_hi, qs: [], keys: Map(num → answer), missing: [] }
+  const chapterFor = (text, pageHeadings) => {
+    const h = pageHeadings.find(x => x.text === text) || state.pages.flatMap(st => st?.headings || []).find(x => normChapter(x.text) === normChapter(text)) || { text, name_en: text, name_hi: text };
+    const name_en = h.name_en || h.text, name_hi = h.name_hi || name_en;
+    const k = normChapter(name_en) || normChapter(h.text);
+    if (!chapters.has(k)) chapters.set(k, { key: k, name_en, name_hi, qs: [], keys: new Map(), missing: [] });
+    return chapters.get(k);
+  };
+  const fallbackName = meta.chapterEn || file.name.replace(/\.pdf$/i, "");
+  let current = null;
+  const fallback = () => current || chapterFor(fallbackName, [{ text: fallbackName, name_en: fallbackName, name_hi: meta.chapterHi || fallbackName }]);
+  const all = [];
+  state.pages.forEach((st, p) => {
+    if (!st) return;
+    const start = current;
+    const pick = text => (text ? chapterFor(text, st.headings) : (start || fallback()));
+    [...st.questions].sort((a, b) => a.column - b.column || a.y - b.y).forEach(q => { const c = pick(q.chapter_heading); q.chapter = c.key; all.push(q); });
+    st.keys.forEach(k => { const c = pick(k.chapter_heading); if (!c.keys.has(k.n)) c.keys.set(k.n, k.answer); });
+    if (st.headings.length) current = chapterFor(st.headings[st.headings.length - 1].text, st.headings);
+  });
+  // answer keys that landed on a chapter without questions: if there is only one chapter, they belong to it
+  const withQs = () => [...chapters.values()].filter(c => all.some(q => q.chapter === c.key));
+  if (withQs().length === 1) { const only = withQs()[0]; chapters.forEach(c => { if (c !== only) c.keys.forEach((a, n) => { if (!only.keys.has(n)) only.keys.set(n, a); }); }); }
+
+  // reading order: page → column → position. Never by question number alone.
+  const order = list => list.sort((a, b) => a.page - b.page || a.column - b.column || a.y - b.y);
+  order(all);
+
+  /* ---- per chapter: drop duplicates (same number on the same or next page) ---- */
+  let merged = [];
+  for (const q of all) {
+    const n = qNum(q);
+    const dupAt = n == null ? -1 : merged.findIndex(m => m.chapter === q.chapter && qNum(m) === n && Math.abs(m.page - q.page) <= 1);
+    if (dupAt < 0) merged.push(q);
+    else if (filled(q) > filled(merged[dupAt])) merged[dupAt] = q;
+  }
+
+  /* ---- per chapter: missing numbers → one more look at the pages where they should be ---- */
+  const missingOf = c => { const nums = new Set(merged.filter(q => q.chapter === c.key).map(qNum).filter(n => n != null)); const max = Math.max(0, ...nums); const out = []; for (let n = 1; n <= max; n++) if (!nums.has(n)) out.push(n); return out; };
+  if (!state.retryDone) {
+    const jobs = new Map(); // page → [{ chapter, n }]
+    chapters.forEach(c => {
+      const qs = merged.filter(q => q.chapter === c.key && qNum(q) != null);
+      missingOf(c).forEach(n => {
+        const before = qs.filter(q => qNum(q) < n).sort((a, b) => qNum(b) - qNum(a))[0], after = qs.filter(q => qNum(q) > n).sort((a, b) => qNum(a) - qNum(b))[0];
+        const from = before ? before.page : after.page, to = after ? after.page : before.page;
+        for (let p = from; p <= to; p++) { if (state.pages[p]?.failed) continue; if (!jobs.has(p)) jobs.set(p, []); jobs.get(p).push({ chapter: c, n }); }
+      });
+    });
+    if (jobs.size) {
+      log(`Missing numbers dobara dhoondh rahe hain (${jobs.size} pages)…`);
+      progress({ label: "Missing questions dobara dhoondh rahe hain…", done: 0, total: 0 });
+      const found = [];
+      await runPool([...jobs.entries()], limits().maxInFlight, async ([p, want]) => {
+        const text = [...new Set(want.map(w => w.chapter))].map(c => `chapter "${c.name_en}": ${want.filter(w => w.chapter === c).map(w => w.n).join(", ")}`).join("; ");
+        try {
+          const out = await ask([{ text: `PAGE ${p + 1} of ${pageCount}:` }, pdfPart(await pdf.chunk(p, p + 1)),
+            { text: `TASK: These questions are missing — ${text}. Return ONLY those of them that START on this page (look in both columns and at the bottom). Return an empty list if none is here.\n${hint}\n${PAGE_RULES}` }], PAGE_SCHEMA);
+          for (const r of out.questions || []) {
+            const w = want.find(x => x.n === qNum(r)); if (!w) continue;
+            const q = normalize(r, p); if (!(q.question_text_en || q.question_text_hi)) continue;
+            q.chapter = w.chapter.key; q.foundOnRetry = true;
+            await cropFigures(q);
+            found.push(q);
+          }
+        } catch (err) { if (err.fatal) throw err; log(`Page ${p + 1}: missing retry fail (${short(err)})`); }
+      });
+      const fresh = found.filter(q => !merged.some(m => m.chapter === q.chapter && qNum(m) === qNum(q)));
+      if (fresh.length) { await solve(fresh, "missing"); merged.push(...fresh); order(merged); log(`${fresh.length} missing questions mil gaye`); }
+      (state.extra ||= []).push(...fresh);
+    }
+    state.retryDone = true; await saver.now();
+  } else if (state.extra?.length) {
+    // resumed after the retry: its finds are kept in state.extra
+    state.extra.forEach(q => { if (!merged.some(m => m.chapter === q.chapter && qNum(m) === qNum(q))) merged.push(q); });
+    order(merged);
+  }
+  chapters.forEach(c => { c.missing = missingOf(c); });
+
+  /* ---------------- decide: save only when solver == printed key ---------------- */
+  for (const q of merged) {
+    const c = chapters.get(q.chapter);
+    const fromTable = c?.keys.get(qNum(q)) || "";
+    const key = q.printed_answer || fromTable;
+    const issues = codeChecks(q);
+    if (q.contFail) issues.push(q.contFail);
+    if (q.printed_answer && fromTable && q.printed_answer !== fromTable) issues.push(`PDF mein do alag answer: question ke saath ${q.printed_answer}, answer key mein ${fromTable}`);
+    if (!key) issues.push("PDF mein is question ka answer nahi mila");
+    if (!q.ai) issues.push("Solver ne answer nahi diya");
+    else if (key && q.ai.answer !== key) issues.push(`Solver ka answer ${q.ai.answer}, PDF key ${key} — dono alag (answer badla nahi gaya)`);
+    q.key = key; q.issues = issues;
+    q.correct_option = key; // the printed answer, never changed automatically
+    q.solution_short_en = q.ai && q.ai.answer === key ? q.ai.solution_en : "";
+    q.solution_short_hi = q.ai && q.ai.answer === key ? q.ai.solution_hi : "";
+  }
+
+  /* ------------------------------- save ------------------------------- */
+  progress({ label: "Saving…", done: 0, total: 0 });
+  const subject = meta.subject || mostCommon(state.pages.map(st => st?.subject).filter(s => s && s !== "Other")) || "Other";
+  const now = new Date().toISOString();
+  merged.forEach((q, i) => { q.seq = i; });
+  const saved = merged.filter(q => !q.issues.length), held = merged.filter(q => q.issues.length);
+  const toRow = (q, importId) => {
+    const c = chapters.get(q.chapter);
+    const row = { ...emptyQuestion, subject, chapter_name_en: c?.name_en || fallbackName, chapter_name_hi: c?.name_hi || meta.chapterHi || fallbackName, created_at: now };
+    TEXT_FIELDS.forEach(f => { row[f] = clean(q[f]); });
+    row.exam_year = q.exam_year; row.correct_option = q.correct_option || "";
+    return { ...row, import_id: importId, seq: q.seq, question_number: q.question_number || "", page: q.page + 1, printed_lang: q.printed_lang,
+      diagram: q.diagram || "", option_diagram: q.option_diagram || "", diagram_spec: "", diagram_svg: "" };
+  };
+  const elapsedMs = (state.elapsedMs || 0) + (performance.now() - started);
+  const api = limiterStats(); const apiCalls = (state.apiCalls || 0) + api.calls;
+  const failedPages = state.pages.map((st, p) => st?.failed ? { page: p + 1, error: st.error } : null).filter(Boolean);
+  const chapterReport = [...chapters.values()].filter(c => merged.some(q => q.chapter === c.key)).map(c => ({
+    name_en: c.name_en, name_hi: c.name_hi,
+    found: merged.filter(q => q.chapter === c.key).length,
+    saved: saved.filter(q => q.chapter === c.key).length,
+    review: held.filter(q => q.chapter === c.key).length,
+    missing: c.missing, answerKey: c.keys.size
+  }));
+  let importId;
+  await db.transaction("rw", [db.imports, db.questions, db.pending_questions, db.runs], async () => {
+    importId = await db.imports.add({ file_name: file.name, file_blob: file, subject, chapter_name_en: chapterReport[0]?.name_en || fallbackName,
+      chapter_name_hi: chapterReport[0]?.name_hi || fallbackName, chapters: chapterReport, count: saved.length, held: held.length, created_at: now });
+    if (saved.length) await db.questions.bulkAdd(saved.map(q => toRow(q, importId)));
+    if (held.length) await db.pending_questions.bulkAdd(held.map(q => ({
+      import_id: importId, seq: q.seq, file_name: file.name, created_at: now, question_number: q.question_number || "",
+      data: toRow(q, importId), locked: lockedFor(q.printed_lang),
+      printed_answer: q.key || "", ai_answer: q.ai?.answer || "", ai_reason: q.ai ? [q.ai.solution_en, q.ai.solution_hi].filter(Boolean).join(" · ") : "",
+      reasons: q.issues, changes: [], translated: true
+    })));
+    await db.runs.delete(runId);
+  });
+
+  const seconds = Math.round(elapsedMs / 1000);
+  log(`✔ ${saved.length} save · ${held.length} Review mein · ${seconds}s · ${apiCalls} API calls${api.rateLimited ? ` (${api.rateLimited}× rate-limit par ruke)` : ""}`);
+  return {
+    importId, seconds, subject, model, apiCalls, api, pageCount, failedPages, chapters: chapterReport,
+    summary: { total: merged.length, saved: saved.length, held: held.length, figures: merged.filter(q => q.diagram || q.option_diagram).length, joined: merged.filter(q => q.joined).length, foundOnRetry: merged.filter(q => q.foundOnRetry).length },
+    items: held.map(q => ({ key: q.seq, n: q.question_number || String(q.seq + 1), page: q.page + 1, chapter: chapters.get(q.chapter)?.name_en || "", reasons: q.issues }))
+  };
+}
+const mostCommon = list => { const m = new Map(); list.forEach(x => m.set(x, (m.get(x) || 0) + 1)); return [...m.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]; };
+
+// Unfinished runs (stopped, or the tab was closed while running), newest first.
+export async function listRuns() {
+  return (await db.runs.toArray()).map(({ file_blob, state, ...r }) => r).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+}
+export const discardRun = id => db.runs.delete(id);
+
+/* ======================= ADMIN: approve a held question ======================= */
+// answer = the answer the admin chose; edits = fields the admin changed (text, diagram…).
+// If the admin changed printed text, or a text field is empty, one translate call fills the other language.
+export async function approvePending({ item, answer, edits = {}, key, model = DEFAULT_MODEL }) {
+  const d = item.data;
+  const q = { ...d, ...edits, correct_option: answer };
+  const editedSource = Object.keys(edits).some(f => (item.locked || []).includes(f) && edits[f] !== d[f]);
+  const empty = TEXT_FIELDS.filter(f => !clean(q[f]));
+  if (editedSource || empty.length) {
+    resetLimiter(); // a stopped run must not block the admin
+    const locked = (item.locked || SRC_FIELDS).filter(f => clean(q[f]));
+    if (editedSource) TEXT_FIELDS.forEach(f => { if (!locked.includes(f)) q[f] = ""; });
+    const payload = [{ index: 0, correct_option: answer, ...Object.fromEntries(TEXT_FIELDS.map(f => [f, q[f] || ""])) }];
+    const out = await callGemini({ key, model, parts: [{ text: `Subject: ${d.subject}. Chapter: ${d.chapter_name_en} / ${d.chapter_name_hi}.\nQUESTIONS (JSON):\n${JSON.stringify(payload)}\n${TRANSLATE_RULES}` }], schema: TRANSLATE_SCHEMA, thinking: "off" });
+    const it = out.items?.[0];
+    if (it) TEXT_FIELDS.forEach(f => { if (!clean(q[f])) q[f] = clean(it[f]); }); // only empty fields; typed text stays
+  }
+  const row = { ...d, ...Object.fromEntries(Object.entries(q).filter(([f]) => f in d || TEXT_FIELDS.includes(f))), correct_option: answer, created_at: new Date().toISOString() };
+  delete row.id;
+  const id = await db.questions.add(row);
+  await db.pending_questions.delete(item.id);
+  const im = await db.imports.get(item.import_id);
+  if (im) await db.imports.update(im.id, { count: (im.count || 0) + 1, held: Math.max(0, (im.held || 1) - 1) });
+  return { id, warnings: TEXT_FIELDS.filter(f => !clean(row[f])).length ? ["Kuch text field abhi bhi khali hain"] : [] };
+}
