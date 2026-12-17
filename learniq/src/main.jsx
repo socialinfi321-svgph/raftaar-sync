@@ -5,7 +5,7 @@ import { db, COLUMNS, sortQuestions } from "./db.js";
 import { sleep, configureLimiter } from "./gemini.js";
 import { openPdf } from "./pdf.js";
 import { runPipeline, approvePending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
-import { sendToSupabase, checkSupabase, groupsToConfirm, confirmProblems, applyConfirmed, TARGETS } from "./supabase-sync.js";
+import { sendToSupabase, checkSupabase, groupsToConfirm, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
 import { makeCleanDiagram, svgUrl, shownDiagram } from "./diagram.js";
 import "./style.css";
 
@@ -216,11 +216,14 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
   const [sbProg, setSbProg] = useState(null);
   const [sbMsg, setSbMsg] = useState(null); // { ok: bool, text }
   const [sbTarget, setSbTarget] = useState(null); // "questions" | "pyq" — asked every time before saving
+  const [sbClass, setSbClass] = useState(null);   // "10" | "12" — asked every time before saving
+  const [sbStep, setSbStep] = useState("choose"); // "choose" (class + table) → "confirm"
   const [sbGroups, setSbGroups] = useState(null); // one per PDF + chapter: subject / chapter (and year) to confirm
-  const openSupabase = () => { setSbMsg(null); setSbProg(null); setSbTarget(null); setSbGroups(null); setSbOpen(true); };
-  async function chooseTarget(t) {
-    setSbTarget(t); setSbGroups(null); setSbMsg(null); setSbProg(null);
-    try { setSbGroups(await groupsToConfirm(t)); } catch (e) { setSbMsg({ ok: false, text: e.message }); }
+  const sbTable = sbTarget && sbClass ? tableOf(sbTarget, sbClass) : "";
+  const openSupabase = () => { setSbMsg(null); setSbProg(null); setSbTarget(null); setSbClass(null); setSbStep("choose"); setSbGroups(null); setSbOpen(true); };
+  async function goConfirm() {
+    setSbStep("confirm"); setSbGroups(null); setSbMsg(null); setSbProg(null);
+    try { setSbGroups(await groupsToConfirm(sbTarget, sbClass)); } catch (e) { setSbMsg({ ok: false, text: e.message }); }
   }
   const patchGroup = (i, patch) => setSbGroups(gs => gs.map((g, j) => (j === i ? { ...g, ...patch } : g)));
   const sbCount = (sbGroups || []).reduce((n, g) => n + g.ids.length, 0);
@@ -232,15 +235,15 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
     let sent = 0;
     try {
       if (kind === "check") {
-        const r = await checkSupabase(sbPw, sbTarget);
+        const r = await checkSupabase(sbPw, sbTarget, sbClass);
         setSbMsg({ ok: true, text: `Connection theek hai: table "${r.table}", images bucket "${r.bucket}".` });
       } else {
         if (sbProblems.length) throw new Error(sbProblems[0]);
         await applyConfirmed(sbGroups, sbTarget); // the subject / chapter / year you confirmed
-        const r = await sendToSupabase({ password: sbPw, target: sbTarget, onProgress: p => { sent = p.done; setSbProg(p); } });
-        setSbMsg({ ok: true, text: r.total ? `${r.sent} questions "${TARGETS[sbTarget]}" (${sbTarget === "pyq" ? "pyq_questions" : "questions"}) mein save ho gaye.` : "Sab pehle se bheje hue hain — kuch naya ya badla nahi." });
+        const r = await sendToSupabase({ password: sbPw, target: sbTarget, cls: sbClass, onProgress: p => { sent = p.done; setSbProg(p); } });
+        setSbMsg({ ok: true, text: r.total ? `${r.sent} questions ${CLASSES[sbClass]} ${TARGETS[sbTarget]} (${sbTable}) mein save ho gaye.` : "Sab pehle se bheje hue hain — kuch naya ya badla nahi." });
         await refresh();
-        setSbGroups(await groupsToConfirm(sbTarget));
+        setSbGroups(await groupsToConfirm(sbTarget, sbClass));
       }
     } catch (e) {
       setSbMsg({ ok: false, text: e.message.slice(0, 400) + (sent ? ` · ${sent} bhej diye the, wo save hain; dobara dabao to baaki jayenge.` : "") });
@@ -357,14 +360,20 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
     {sbOpen && <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !sbBusy && setSbOpen(false)}><div className="edit-modal pdf-modal sb-modal">
       <div className="modal-head"><h3>Asli Supabase mein bhejo</h3><button className="icon-btn" disabled={sbBusy} onClick={() => setSbOpen(false)}><X /></button></div>
       {server && !server.supabase && <p className="bad-note">learniq/.env mein <code>LEARNIQ_SERVER_URL=https://TUMHARI-SITE.vercel.app</code> daalo aur <code>npm run dev</code> dobara chalao.</p>}
-      {!sbTarget ? <>
+      {sbStep === "choose" ? <>
+        <p className="sb-question">Ye questions kis class ke hain?</p>
+        <div className="sb-targets">
+          {Object.entries(CLASSES).map(([c, label]) => <button key={c} className={`soft-btn ${sbClass === c ? "picked" : ""}`} onClick={() => setSbClass(c)}><b>{label} class</b><small>Class {c}</small></button>)}
+        </div>
         <p className="sb-question">Ye questions kahan save karne hain: Questions ya PYQ?</p>
         <div className="sb-targets">
-          <button className="soft-btn" onClick={() => chooseTarget("questions")}><b>Questions</b><small>questions table · chapter-wise practice</small></button>
-          <button className="soft-btn" onClick={() => chooseTarget("pyq")}><b>PYQ</b><small>pyq_questions table · saal (year) zaroori</small></button>
+          <button className={`soft-btn ${sbTarget === "questions" ? "picked" : ""}`} onClick={() => setSbTarget("questions")}><b>Questions</b><small>chapter-wise practice</small></button>
+          <button className={`soft-btn ${sbTarget === "pyq" ? "picked" : ""}`} onClick={() => setSbTarget("pyq")}><b>PYQ</b><small>saal (year) zaroori</small></button>
         </div>
+        {sbTable && <p className="pdf-note">Ye questions table <b>{sbTable}</b> mein jayenge.</p>}
+        <div className="dt-actions"><button className="primary-btn" disabled={!sbTable} onClick={goConfirm}>Aage</button></div>
       </> : <>
-        <p className="pdf-note">Table: <b>{TARGETS[sbTarget]}</b> ({sbTarget === "pyq" ? "pyq_questions" : "questions"}) · <button className="link-btn" disabled={sbBusy} onClick={() => { setSbTarget(null); setSbGroups(null); setSbMsg(null); }}>badlo</button><br />
+        <p className="pdf-note">Table: <b>{CLASSES[sbClass]} {TARGETS[sbTarget]}</b> ({sbTable}) · <button className="link-btn" disabled={sbBusy} onClick={() => { setSbStep("choose"); setSbGroups(null); setSbMsg(null); }}>badlo</button><br />
           {sbGroups ? <><b>{sbCount}</b> naye ya badle hue questions jayenge. Neeche PDF se pehchana gaya subject aur chapter likha hai — check karo, zarurat ho to badlo.</> : "Questions gin rahe hain…"} Review wale questions approve hone ke baad hi jayenge.</p>
         {sbGroups?.map((g, i) => <div className="sb-group" key={g.key}>
           <div className="sb-group-head"><b>{g.file || "PDF"}</b><span>{g.ids.length} questions</span></div>
@@ -381,7 +390,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
         {sbMsg && <p className={sbMsg.ok ? "ok-note" : "bad-note"}>{sbMsg.text}</p>}
         <div className="dt-actions"><button className="soft-btn" disabled={sbBusy} onClick={() => sbRun("check")}>Connection check</button><button className="primary-btn" disabled={sbBusy || !sbCount || sbProblems.length > 0} onClick={() => sbRun("send")}>{sbBusy ? <span className="spinner" /> : <CloudUpload size={17} />} {sbCount ? `Haan, sahi hai — ${sbCount} questions save karo` : "Bhejne ko kuch nahi"}</button></div>
       </>}
-      {!sbTarget && sbMsg && <p className={sbMsg.ok ? "ok-note" : "bad-note"}>{sbMsg.text}</p>}
+      {sbStep === "choose" && sbMsg && <p className={sbMsg.ok ? "ok-note" : "bad-note"}>{sbMsg.text}</p>}
     </div></div>}
 
     {editing && <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && setEditing(null)}><div className="edit-modal">

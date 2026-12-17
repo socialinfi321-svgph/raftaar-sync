@@ -4,9 +4,10 @@
  * Path: this app → local proxy /api/learniq → your Vercel site /api/learniq → Supabase.
  * The Supabase URL and key live only in Vercel. The app sends the Vercel ADMIN_PASSWORD with each request.
  *
- * Before sending, the admin chooses the table (target):
- *   "questions" → public.questions
- *   "pyq"       → public.pyq_questions (exam_year must be a number; the admin is asked when a question has none)
+ * Before sending, the admin chooses the class (10 / 12) and the kind (target), which together pick the table:
+ *   class 12 + "questions" → public.class_12_questions      class 12 + "pyq" → public.class_12_pyq_questions
+ *   class 10 + "questions" → public.class_10_questions      class 10 + "pyq" → public.class_10_pyq_questions
+ *   (PYQ: exam_year must be a number; the admin is asked when a question has none)
  * and confirms subject / chapter per group (one group = one PDF + chapter), pre-filled from the PDF.
  *
  * Only questions that are new or changed since the last send TO THAT TABLE go out (a hash per table is kept
@@ -16,6 +17,8 @@
 import { db, sortQuestions } from "./db.js";
 
 export const TARGETS = { questions: "Questions", pyq: "PYQ" };
+export const CLASSES = { "10": "10th", "12": "12th" };
+export const tableOf = (target, cls) => `class_${cls}_${target === "pyq" ? "pyq_questions" : "questions"}`;
 const MAX_BATCH_BYTES = 3_000_000; // Vercel accepts up to 4.5 MB per request
 const MAX_BATCH_ROWS = 20;
 const SENT_FIELDS = ["subject", "chapter_name_en", "chapter_name_hi", "question_text_en", "question_text_hi",
@@ -33,8 +36,9 @@ async function hashOf(text) {
 const parseSpec = s => { if (!s) return null; if (typeof s === "object") return s; try { return JSON.parse(s); } catch { return null; } };
 // "NEET 2019", "AIPMT-2014", "2019.pdf" → 2019; nothing found → null
 export const yearOf = s => { const m = String(s || "").match(/(?<!\d)(19[5-9]\d|20\d\d)(?!\d)/); return m ? Number(m[1]) : null; };
-// what was last sent to this table (rows sent before tables could be chosen went to "questions")
-const sentHash = (q, target) => q.synced?.[target] ?? (target === "questions" ? q.synced_hash : undefined);
+// what was last sent to this table. Older sends were recorded as "questions" / "pyq": those tables are now class 12.
+const sentHash = (q, table) => q.synced?.[table]
+  ?? (table === "class_12_questions" ? q.synced?.questions ?? q.synced_hash : table === "class_12_pyq_questions" ? q.synced?.pyq : undefined);
 
 // What one local row looks like in Supabase (images still as data URLs; the server uploads them).
 export function toRemote(q, fileName) {
@@ -59,10 +63,10 @@ async function call(body) {
   return json;
 }
 
-export const checkSupabase = (password, target) => call({ action: "check", password, target });
+export const checkSupabase = (password, target, cls) => call({ action: "check", password, target, class_level: cls });
 
-// Rows that are new or changed since the last send to this table.
-export async function unsentQuestions(target) {
+// Rows that are new or changed since the last send to this table (table = tableOf(target, cls)).
+export async function unsentQuestions(table) {
   const [rows, imports] = await Promise.all([db.questions.toArray(), db.imports.toArray()]);
   const files = new Map(imports.map(im => [im.id, im.file_name]));
   const out = [];
@@ -71,16 +75,16 @@ export async function unsentQuestions(target) {
     const remote = toRemote(q, files.get(q.import_id));
     const json = JSON.stringify(remote);
     const hash = await hashOf(json);
-    if (hash !== sentHash(q, target)) out.push({ id: q.id, q, remote, json, hash, file: files.get(q.import_id) || "" });
+    if (hash !== sentHash(q, table)) out.push({ id: q.id, q, remote, json, hash, file: files.get(q.import_id) || "" });
   }
   return out;
 }
 
 // Groups to confirm before sending: one per PDF + subject + chapter, pre-filled with what was read from the PDF.
 // noYear = questions without a year in their exam_year; yearGuess = a year in the PDF's file name, if any.
-export async function groupsToConfirm(target) {
+export async function groupsToConfirm(target, cls) {
   const groups = new Map();
-  for (const it of await unsentQuestions(target)) {
+  for (const it of await unsentQuestions(tableOf(target, cls))) {
     const k = [it.q.import_id ?? "", it.q.subject, it.q.chapter_name_en, it.q.chapter_name_hi].join("\u0001");
     if (!groups.has(k)) groups.set(k, { key: k, ids: [], noYearIds: [], file: it.file, subject: it.q.subject || "",
       chapter_name_en: it.q.chapter_name_en || "", chapter_name_hi: it.q.chapter_name_hi || "", yearGuess: yearOf(it.file), year: "", noAnswer: 0 });
@@ -117,9 +121,11 @@ export async function applyConfirmed(groups, target) {
 }
 
 // onProgress({ done, total }) after each batch. Stops at the first failed batch; what was sent stays sent.
-export async function sendToSupabase({ password, target, onProgress = () => {} }) {
+export async function sendToSupabase({ password, target, cls, onProgress = () => {} }) {
   if (!TARGETS[target]) throw new Error("Pehle chuno: Questions ya PYQ");
-  const todo = await unsentQuestions(target);
+  if (!CLASSES[cls]) throw new Error("Pehle chuno: 10th ya 12th");
+  const table = tableOf(target, cls);
+  const todo = await unsentQuestions(table);
   const total = todo.length;
   if (!total) return { sent: 0, total: 0 };
 
@@ -134,14 +140,14 @@ export async function sendToSupabase({ password, target, onProgress = () => {} }
   let sent = 0;
   onProgress({ done: 0, total });
   for (const batch of batches) {
-    const r = await call({ action: "save", password, target, rows: batch.map(b => b.remote) });
+    const r = await call({ action: "save", password, target, class_level: cls, rows: batch.map(b => b.remote) });
     const urls = new Map((r.saved || []).map(s => [s.source_key, s]));
     const at = new Date().toISOString();
     await db.transaction("rw", db.questions, async () => {
       for (const b of batch) {
         const u = urls.get(b.remote.source_key) || {};
         const cur = (await db.questions.get(b.id)) || {};
-        await db.questions.update(b.id, { synced: { ...(cur.synced || {}), [target]: b.hash }, synced_at: at,
+        await db.questions.update(b.id, { synced: { ...(cur.synced || {}), [table]: b.hash }, synced_at: at,
           diagram_url: u.diagram_url || "", option_diagram_url: u.option_diagram_url || "" });
       }
     });

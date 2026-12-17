@@ -1,11 +1,11 @@
 // Learniq → real Supabase. The Learniq app (learniq/ folder, runs on your computer) sends approved questions here,
 // and this function saves them. It uses env vars this Vercel project already has:
 //   SUPABASE_URL, SUPABASE_SERVICE_KEY, ADMIN_PASSWORD
-// Optional: LEARNIQ_TABLE (default "questions"), LEARNIQ_PYQ_TABLE (default "pyq_questions"),
-// LEARNIQ_BUCKET (default "question-diagrams").
+// Optional: LEARNIQ_BUCKET (default "question-diagrams").
 //
-// target "questions" → questions table (exam_year as text, solution in solution_short_en/hi)
-// target "pyq"       → pyq_questions table (exam_year integer, question_type 'objective', solution in answer_text_en/hi)
+// The table comes from class_level (10 / 12) and target:
+//   target "questions" → class_<10|12>_questions      (exam_year as text, solution in solution_short_en/hi)
+//   target "pyq"       → class_<10|12>_pyq_questions  (exam_year integer, question_type 'objective', solution in answer_text_en/hi)
 //
 // Diagrams are stored as image FILES in Supabase Storage; the table row keeps only their public URL.
 // A row is matched by source_key (a fixed id the app gives each question), so pressing the button again
@@ -14,7 +14,7 @@
 // This file does not import lib/core.js and changes nothing in the channel-sync code.
 import crypto from 'node:crypto';
 
-const TABLES = { questions: process.env.LEARNIQ_TABLE || 'questions', pyq: process.env.LEARNIQ_PYQ_TABLE || 'pyq_questions' };
+const tableOf = (target, cls) => `class_${cls}_${target === 'pyq' ? 'pyq_questions' : 'questions'}`;
 const BUCKET = process.env.LEARNIQ_BUCKET || 'question-diagrams';
 const MAX_ROWS = 25;
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
@@ -135,7 +135,9 @@ export default async function handler(req, res) {
     const sb = env();
     const target = body.target === 'pyq' ? 'pyq' : body.target === 'questions' ? 'questions' : null;
     if (!target) throw new UserError('Table chuno: Questions ya PYQ.');
-    const TABLE = TABLES[target];
+    const cls = ['10', '12'].includes(String(body.class_level)) ? String(body.class_level) : null;
+    if (!cls) throw new UserError('Class chuno: 10th ya 12th.');
+    const TABLE = tableOf(target, cls);
 
     // Is the table there with the columns we need?
     if (body.action === 'check') {

@@ -210,3 +210,4 @@
 .sb-modal{width:min(620px,100%)}.sb-question{margin:0;font:700 15px Manrope;color:#17212f}
 .sb-targets{display:grid;grid-template-columns:1fr 1fr;gap:10px}.sb-targets .soft-btn{flex-direction:column;align-items:flex-start;padding:14px;gap:4px}.sb-targets b{font-size:14px;color:#17212f}.sb-targets small{font-size:10.5px;color:#8995a0;font-weight:500}
 .sb-group{border:1px solid #e7ecf0;border-radius:10px;padding:12px}.sb-group-head{display:flex;justify-content:space-between;font-size:12px;margin-bottom:8px;color:#52606d}.sb-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.sb-targets .soft-btn.picked{border-color:#0786b4;background:#eaf6fa;box-shadow:0 0 0 2px #0786b433}

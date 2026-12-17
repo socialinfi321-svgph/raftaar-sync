@@ -25,13 +25,21 @@ After all pages are done, the app goes through the questions in reading order (p
   Everything else goes to **Review** with the reason. The answer is never changed automatically.
 
 ## Sending to the real Supabase
-Question Bank → **Supabase mein bhejo**. The app first asks **"Ye questions kahan save karne hain: Questions ya PYQ?"**
-- **Questions** → `public.questions` (exam_year as text, solution in `solution_short_en/hi`).
-- **PYQ** → `public.pyq_questions` (exam_year as a number, `question_type = 'objective'`, solution in `answer_text_en/hi`).
-  If a question has no year, the app asks for one (pre-filled when the PDF's file name has a year, e.g. `2019.pdf`).
+Question Bank → **Supabase mein bhejo**. The app first asks two things:
+**"Ye questions kis class ke hain?"** (10th / 12th) and **"Ye questions kahan save karne hain: Questions ya PYQ?"**
+Together they pick the table:
+
+| | Questions | PYQ |
+|---|---|---|
+| 12th | `class_12_questions` | `class_12_pyq_questions` |
+| 10th | `class_10_questions` | `class_10_pyq_questions` |
+
+- Questions tables: exam_year as text, solution in `solution_short_en/hi`.
+- PYQ tables: exam_year as a number, `question_type = 'objective'`, solution in `answer_text_en/hi`. If a question has
+  no year, the app asks for one (pre-filled when the PDF's file name has a year, e.g. `2019.pdf`).
 
 Then it shows, per PDF and chapter, the **subject and chapter read from the PDF**. You can change them, and nothing is
-saved until you press **"Haan, sahi hai — … save karo"**. What was sent is tracked per table, so the same questions can go to both.
+saved until you press **"Haan, sahi hai — … save karo"**. What was sent is tracked per table.
 
 `this app → /api/learniq on your computer → your Vercel site /api/learniq (../api/learniq.js) → Supabase`
 
@@ -45,8 +53,10 @@ saved until you press **"Haan, sahi hai — … save karo"**. What was sent is t
 - Deleting here does **not** delete in Supabase. After "Delete all" and a re-import, the same questions are sent as new rows.
 
 ### One-time setup
-1. Supabase → SQL Editor → run [`supabase/schema.sql`](supabase/schema.sql). It only adds columns to `questions` and
-   `pyq_questions`, and creates the Storage bucket. Nothing is deleted. It is safe to run twice.
+1. Supabase → SQL Editor → run [`supabase/schema.sql`](supabase/schema.sql). It renames `questions` → `class_12_questions`
+   and `pyq_questions` → `class_12_pyq_questions` (all rows kept), creates the empty class 10 tables, adds the Learniq
+   columns, and creates the Storage bucket. Nothing is deleted. It is safe to run twice.
+   **Any app that reads the old table names must be changed to the new names.**
 2. Push this repo, so Vercel deploys `api/learniq.js`. The env vars it needs are already there.
 3. In `learniq/.env`, set `LEARNIQ_SERVER_URL=https://<your-site>.vercel.app`, then restart `npm run dev`.
 4. Press **Connection check** in the dialog. It shows a clear error if a column or the bucket is missing.
