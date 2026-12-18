@@ -7,7 +7,7 @@
  * Before sending, the admin chooses the class (10 / 12) and the kind (target), which together pick the table:
  *   class 12 + "questions" → public.class_12_questions      class 12 + "pyq" → public.class_12_pyq_questions
  *   class 10 + "questions" → public.class_10_questions      class 10 + "pyq" → public.class_10_pyq_questions
- *   (PYQ: exam_year must be a number; the admin is asked when a question has none)
+ *   (no year in the PDF: the admin may type one; left empty, "Maybe" is saved)
  * and confirms subject / chapter per group (one group = one PDF + chapter), pre-filled from the PDF.
  *
  * Only questions that are new or changed since the last send TO THAT TABLE go out (a hash per table is kept
@@ -103,7 +103,6 @@ export function confirmProblems(groups, target) {
     const name = `${g.file || "PDF"} · ${g.chapter_name_en || "chapter?"}`;
     if (!g.subject.trim()) out.push(`${name}: subject likho`);
     if (target === "questions" && (!g.chapter_name_en.trim() || !g.chapter_name_hi.trim())) out.push(`${name}: chapter ka naam English aur Hindi dono mein likho`);
-    if (target === "pyq" && g.noYearIds.length && !yearOf(g.year)) out.push(`${name}: ${g.noYearIds.length} questions mein year nahi mila — year likho (jaise 2019)`);
     if (g.noAnswer) out.push(`${name}: ${g.noAnswer} questions ka correct option (A/B/C/D) khali hai — Question Bank mein Edit karke bharo`);
   });
   return out;

@@ -11,9 +11,11 @@
  * Then, in reading order (page → column → position):
  *   - the chapter heading is carried forward to every question; numbers restart per chapter, so de-duplication,
  *     missing-number checks and answer-key matching are done PER CHAPTER
- *   - a question is saved only if the solver agrees with the printed answer AND every code check passes.
+ *   - the answer printed in the PDF is ALWAYS the answer. Gemini only writes the explanation (English + Hindi).
+ *     If the blind solver's answer differs from the PDF, the question is solved again WITH the PDF answer given,
+ *     and that explanation is used. The answer is never changed.
+ *   - every question with a diagram goes to Review, as does any question failing a code check.
  *   - options printed twice ("Fe / Fe", or "Iron / लोहा" in the English field) are cleaned by code (fixRepeats).
- *     Everything else goes to Review with the reason. The answer is never changed automatically.
  *
  * Progress is checkpointed per page in db.runs: a run stopped by the daily quota, a lost connection or a closed tab
  * resumes where it stopped (runPipeline({ runId })).
@@ -75,15 +77,26 @@ STRUCTURE
 - continues_on_next_page: true if the question or its options are cut off at the bottom of the page.
 - printed_answer: the answer printed with the question (A/B/C/D; convert 1/2/3/4 or a/b/c/d), else "".
 - answer_key: every entry of an answer-key table or list printed on the page (question number → A/B/C/D), else [].
-- exam_year: the exam/year tag printed with the question, e.g. "NEET 2019", else "".
+- exam_year: the exam name and year printed with THAT question (often in brackets at its start or end), copied as printed, e.g. "NEET 2019", "[AIPMT 2015]" → "AIPMT 2015", "CBSE 2020", "(2018)" → "2018", "JEE Main 2021, 2022". Only a tag printed with this question — never guess, never take it from another question, the page header or the file name. "" if no year is printed with it.
 
 FIGURES
 - has_figure: true if the question has a figure, circuit, graph, structure or drawn table. figure_page: the page it is on (1 = first page given). figure_box: [ymin, xmin, ymax, xmax] on a 0–1000 scale of that page, around the figure only (not the question text); [] if none.
 - options_are_figures: true if the four options are pictures or graphs. options_box: ONE box around all four option pictures INCLUDING their (A)–(D) labels, on the same page as figure_page; [] otherwise. Then the option text fields hold only "Figure (A)" … "Figure (D)" / "चित्र (A)" … "चित्र (D)".`;
 
+const EXPLAIN_SCHEMA = obj({
+  answers: { type: "ARRAY", items: obj({ index: INT, solution_en: STR, solution_hi: STR }, ["index", "solution_en", "solution_hi"]) }
+}, ["answers"]);
+
+const EXPLANATION_STYLE = `solution_en: a short step-by-step explanation in English (2–4 short lines: the key formula or fact, the working, and why that option is right). solution_hi: the same explanation in natural NCERT Hindi (digits 0–9). Both are required.`;
+
 const SOLVE_RULES = `
 Solve each MCQ above yourself. You get only the question, its four options and, where given, its figure. Work it out from first principles (physics / chemistry / maths / biology) and only then choose.
-For each question return: index, answer (A/B/C/D), solution_en (1–2 short lines: the key formula or fact and the result) and solution_hi (the same in natural NCERT Hindi, digits 0–9).`;
+For each question return: index, answer (A/B/C/D), ${EXPLANATION_STYLE}`;
+
+const EXPLAIN_RULES = `
+Each MCQ above comes with correct_option: the answer from the official answer key printed in the book. It IS correct — never question or change it.
+Solve the question again carefully so that your working reaches exactly that option, and explain it.
+For each question return: index, ${EXPLANATION_STYLE}`;
 
 /* ------------------------------ helpers ----------------------------- */
 const DEV_DIGITS = "०१२३४५६७८९";
@@ -162,7 +175,7 @@ function normalize(r, page, span = 1) {
   SRC_FIELDS.forEach(f => { q[f] = clean(r[f]); });
   q.printed_lang = ["en", "hi", "both"].includes(r.printed_language) ? r.printed_language : (q.question_text_en ? "en" : "hi");
   q.printed_answer = ABCD(r.printed_answer);
-  q.exam_year = clean(r.exam_year);
+  q.exam_year = clean(r.exam_year).replace(/^[\[(【{\s]+|[\])】}\s.,;:]+$/g, ""); // "[NEET 2019]" → "NEET 2019"; nothing printed → ""
   q.cont = !!r.continues_on_next_page;
   q.figure_page = page + clamp((Number(r.figure_page) || 1) - 1, 0, span - 1);
   q.has_figure = !!r.has_figure && validBox(r.figure_box);
@@ -288,6 +301,27 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
       (r?.answers || []).forEach(a => {
         const q = batch[Number(a.index)], ans = ABCD(a.answer);
         if (q && ans) q.ai = { answer: ans, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
+      });
+    }
+  };
+
+  /* ---- explain: the solver disagreed with the PDF (or gave nothing). Solve again WITH the PDF answer given;
+         the answer stays the PDF's, Gemini only writes the explanation (English + Hindi) ---- */
+  const explain = async (list, keyOf) => {
+    for (const batch of chunksOf(list, SOLVE_BATCH)) {
+      const payload = batch.map((q, i) => ({ index: i, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q), correct_option: keyOf(q) }));
+      const figs = batch.flatMap((q, i) => [
+        ...(q.diagram ? [{ text: `FIGURE for index ${i}:` }, imgPart(q.diagram)] : []),
+        ...(q.option_diagram ? [{ text: `OPTION FIGURES (A)–(D) for index ${i}:` }, imgPart(q.option_diagram)] : [])
+      ]);
+      let r = null;
+      for (let t = 1; t <= 2 && !r; t++) {
+        try { r = await ask([{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: EXPLAIN_RULES }], EXPLAIN_SCHEMA, "low"); }
+        catch (err) { if (err.fatal) throw err; log(`Explanation fail (try ${t}): ${short(err)}`); }
+      }
+      (r?.answers || []).forEach(a => {
+        const q = batch[Number(a.index)];
+        if (q) q.explained = { answer: keyOf(q), solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
       });
     }
   };
@@ -431,21 +465,33 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
   }
   chapters.forEach(c => { c.missing = missingOf(c); });
 
-  /* ---------------- decide: save only when solver == printed key ---------------- */
+  /* ---------------- decide: the PDF answer is always the answer ---------------- */
+  const keyOf = q => {
+    const fromTable = chapters.get(q.chapter)?.keys.get(qNum(q)) || "";
+    return { fromTable, key: q.printed_answer || fromTable };
+  };
+  // solver disagreed with the PDF (or gave no answer): solve again with the PDF answer, for the explanation only
+  const redo = merged.filter(q => { const { key } = keyOf(q); return key && (!q.ai || q.ai.answer !== key) && q.explained?.answer !== key; });
+  if (redo.length) {
+    log(`${redo.length} questions mein Gemini ka answer PDF se alag tha — PDF answer ke saath dobara solve ho rahe hain (sirf explanation ke liye)…`);
+    progress({ label: "PDF answer ke saath explanation likh rahe hain…", done: 0, total: 0 });
+    await explain(redo, q => keyOf(q).key);
+    await saver.now();
+  }
   for (const q of merged) {
-    const c = chapters.get(q.chapter);
-    const fromTable = c?.keys.get(qNum(q)) || "";
-    const key = q.printed_answer || fromTable;
+    const { fromTable, key } = keyOf(q);
     const issues = codeChecks(q);
     if (q.contFail) issues.push(q.contFail);
     if (q.printed_answer && fromTable && q.printed_answer !== fromTable) issues.push(`PDF mein do alag answer: question ke saath ${q.printed_answer}, answer key mein ${fromTable}`);
     if (!key) issues.push("PDF mein is question ka answer nahi mila");
-    if (!q.ai) issues.push("Solver ne answer nahi diya");
-    else if (key && q.ai.answer !== key) issues.push(`Solver ka answer ${q.ai.answer}, PDF key ${key} — dono alag (answer badla nahi gaya)`);
+    if (q.diagram || q.option_diagram || q.has_figure || q.options_are_figures) issues.push("Diagram wala question — diagram aur text check karke approve karo");
+    const sol = q.ai && q.ai.answer === key ? q.ai : q.explained?.answer === key ? q.explained : null;
+    if (key && !sol) issues.push("Explanation nahi bani (Gemini ne jawab nahi diya)");
+    else if (sol && (!sol.solution_en || !sol.solution_hi)) issues.push("Explanation English aur Hindi dono mein nahi bani");
     q.key = key; q.issues = issues;
-    q.correct_option = key; // the printed answer, never changed automatically
-    q.solution_short_en = q.ai && q.ai.answer === key ? q.ai.solution_en : "";
-    q.solution_short_hi = q.ai && q.ai.answer === key ? q.ai.solution_hi : "";
+    q.correct_option = key; // always the printed answer
+    q.solution_short_en = sol?.solution_en || "";
+    q.solution_short_hi = sol?.solution_hi || "";
   }
 
   /* ------------------------------- save ------------------------------- */
@@ -480,7 +526,9 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     if (held.length) await db.pending_questions.bulkAdd(held.map(q => ({
       import_id: importId, seq: q.seq, file_name: file.name, created_at: now, question_number: q.question_number || "",
       data: toRow(q, importId), locked: lockedFor(q.printed_lang),
-      printed_answer: q.key || "", ai_answer: q.ai?.answer || "", ai_reason: q.ai ? [q.ai.solution_en, q.ai.solution_hi].filter(Boolean).join(" · ") : "",
+      printed_answer: q.key || "",
+      ai_answer: q.solution_short_en || q.solution_short_hi ? q.key : q.ai?.answer || "",
+      ai_reason: q.solution_short_en || q.solution_short_hi ? [q.solution_short_en, q.solution_short_hi].filter(Boolean).join(" · ") : q.ai ? [q.ai.solution_en, q.ai.solution_hi].filter(Boolean).join(" · ") : "",
       reasons: q.issues, changes: [], translated: true
     })));
     await db.runs.delete(runId);

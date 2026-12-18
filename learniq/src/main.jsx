@@ -282,7 +282,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       <header className="topbar"><button className="hamburger" onClick={() => setMenuOpen(true)}><Menu /></button><div><div className="crumb">LEARNIQ <span>/</span> {nav.find(n => n.id === page)?.label.toUpperCase()}</div><h1>{titles[page]}</h1></div><div className="top-right"><span className="model-chip"><Zap size={14} /> {modelName}</span><div className="avatar">L</div></div></header>
 
       {page === "upload" && <section className="content">
-        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call blind solve. Solver aur PDF ka answer mile tabhi save, warna Review. Answer kabhi apne aap nahi badlta.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
+        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call solve (sirf explanation ke liye). Answer hamesha PDF wala rehta hai; Gemini ka answer alag aaye to PDF answer ke saath dobara solve hota hai. Explanation English + Hindi dono mein. Diagram wale questions Review mein.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
         <div className="stats"><div className="stat-card"><span>Questions saved</span><b>{allQuestions.length}</b><small>In this browser</small></div><div className="stat-card"><span>Review mein</span><b>{pending.length}</b><small>Admin ka faisla chahiye</small></div><div className="stat-card"><span>Chapters</span><b>{chapters.length}</b><small>In question bank</small></div></div>
         <div className="panel upload-panel">
           <div className="panel-head"><div><h3>New PDF import</h3><p>Chapter PDF ki headings se khud aata hai. Neeche wala chapter sirf tab lagega jab PDF mein heading na ho.</p></div><span className="step">01 / IMPORT</span></div>
@@ -315,13 +315,13 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       </section>}
 
       {page === "review" && <section className="content">
-        <div className="page-heading"><div><div className="eyebrow">ADMIN PANEL · REVIEW</div><h2>Questions jinpe aapka faisla chahiye</h2><p>Yahan wo questions hain jinme solver ka answer PDF key se nahi mila, PDF mein answer nahi tha, ya koi check fail hua (khali/same option, figure nahi mila, English/Hindi text PDF mein nahi mila). Answer apne aap nahi badla gaya — sahi answer chuno, zarurat ho to text ya figure theek karo, aur Approve karo.</p></div></div>
+        <div className="page-heading"><div><div className="eyebrow">ADMIN PANEL · REVIEW</div><h2>Questions jinpe aapka faisla chahiye</h2><p>Yahan wo questions hain jinme diagram hai, PDF mein answer nahi tha, explanation nahi bani, ya koi check fail hua (khali/same option, figure nahi mila, English/Hindi text PDF mein nahi mila). Answer PDF wala hi hai — check karo, zarurat ho to text ya figure theek karo, aur Approve karo.</p></div></div>
         {pending.length ? <div className="review-list">{pending.map(it => <ReviewCard key={it.id} item={it} onApprove={approve} onReject={reject} diagramProps={diagramProps} />)}</div>
           : <div className="empty-test"><CheckCircle2 size={34} /><h3>Review ke liye kuch nahi hai</h3><p>Saare questions save ho chuke hain.</p></div>}
       </section>}
 
       {page === "database" && <section className="content wide-content">
-        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Table: <code>public.questions</code> · {allQuestions.length} records · PDF order</p></div><div className="head-actions"><button className="soft-btn primary-soft" onClick={openSupabase} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
+        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Is computer ka local database (asli Supabase mein "Supabase mein bhejo" se jata hai) · {allQuestions.length} records · PDF order</p></div><div className="head-actions"><button className="soft-btn primary-soft" onClick={openSupabase} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
         <div className="table-toolbar"><div className="toolbar-left"><div className="searchbox"><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search any column…" /></div><select className="chapter-select" value={chapterFilter} onChange={e => setChapterFilter(e.target.value)}><option value="">All chapters</option>{chapters.map(c => <option key={c}>{c}</option>)}</select></div><span>{filtered.length} rows</span></div>
         <div className="table-wrap full-table"><table><thead><tr>{COLUMNS.map(c => <th key={c}>{c}</th>)}<th>diagram</th><th></th></tr></thead><tbody>
           {filtered.map(q => <tr key={q.id}>{COLUMNS.map(c => <td key={c} className={`${c === "id" ? "id-cell" : ""} ${c.endsWith("_hi") ? "hindi-cell" : ""}`}>{c === "correct_option" ? <span className="answer-tag">{q[c]}</span> : c === "created_at" ? (q[c] ? new Date(q[c]).toLocaleString() : "—") : <div className="cell-clamp" title={q[c]}>{q[c] || <span className="null">NULL</span>}</div>}</td>)}<td>{shownDiagram(q) || q.option_diagram ? <img className="thumb" src={shownDiagram(q) || q.option_diagram} alt="diagram" /> : <span className="null">—</span>}</td><td className="actions-cell"><button className="icon-btn" onClick={() => setEditing({ ...q })}>Edit</button><button className="icon-btn danger" onClick={() => deleteQuestion(q.id)}><Trash2 size={15} /></button></td></tr>)}
@@ -379,7 +379,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
           <div className="sb-group-head"><b>{g.file || "PDF"}</b><span>{g.ids.length} questions</span></div>
           <div className="sb-grid">
             <label>Subject<input value={g.subject} disabled={sbBusy} onChange={e => patchGroup(i, { subject: e.target.value })} /></label>
-            {sbTarget === "pyq" && g.noYearIds.length > 0 && <label>Year ({g.noYearIds.length} questions mein year nahi mila)<input inputMode="numeric" placeholder="jaise 2019" value={g.year} disabled={sbBusy} onChange={e => patchGroup(i, { year: e.target.value })} /></label>}
+            {sbTarget === "pyq" && g.noYearIds.length > 0 && <label>Year ({g.noYearIds.length} questions mein year nahi mila — khali chhodo to "Maybe" save hoga)<input inputMode="numeric" placeholder="Maybe" value={g.year} disabled={sbBusy} onChange={e => patchGroup(i, { year: e.target.value })} /></label>}
             <label>Chapter (English)<input value={g.chapter_name_en} disabled={sbBusy} onChange={e => patchGroup(i, { chapter_name_en: e.target.value })} /></label>
             <label>Chapter (Hindi)<input value={g.chapter_name_hi} disabled={sbBusy} onChange={e => patchGroup(i, { chapter_name_hi: e.target.value })} /></label>
           </div>
@@ -412,7 +412,7 @@ function Report({ report, goReview }) {
     <div className="panel-head"><div><h3>Import report · {report.subject}</h3><p>Model: {report.model} · {report.pageCount} pages · {fmtTime(report.seconds)} · {report.apiCalls} API calls{report.api.rateLimited ? ` · ${report.api.rateLimited}× rate-limit par ruke` : ""}</p></div><span className="step">02 / REPORT</span></div>
     <div className="report-stats">
       <div><b>{s.total}</b><span>Questions mile</span></div>
-      <div className="ok"><b>{s.saved}</b><span>Save hue (solver = PDF key)</span></div>
+      <div className="ok"><b>{s.saved}</b><span>Save hue (PDF answer + explanation)</span></div>
       <div className="flag"><b>{s.held}</b><span>Review mein</span></div>
       <div><b>{s.figures}</b><span>Figures crop hue</span></div>
       <div><b>{report.apiCalls}</b><span>API calls</span></div>
@@ -552,7 +552,7 @@ function ReviewCard({ item, onApprove, onReject, diagramProps }) {
         </span>
       </button>;
     })}</div>
-    {item.ai_reason && <p className="review-reason"><b>Solver ({item.ai_answer}):</b> {item.ai_reason}</p>}
+    {item.ai_reason && <p className="review-reason"><b>Explanation ({item.ai_answer}):</b> {item.ai_reason}</p>}
 
     <div className="review-foot">
       <span>{answer ? `Final answer: ${answer}` : "Pehle sahi answer chuno"}</span>

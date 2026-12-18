@@ -4,8 +4,8 @@
 // Optional: LEARNIQ_BUCKET (default "question-diagrams").
 //
 // The table comes from class_level (10 / 12) and target:
-//   target "questions" → class_<10|12>_questions      (exam_year as text, solution in solution_short_en/hi)
-//   target "pyq"       → class_<10|12>_pyq_questions  (exam_year integer, question_type 'objective', solution in answer_text_en/hi)
+//   target "questions" → class_<10|12>_questions      (exam_year as text, 'Maybe' when none, solution in solution_short_en/hi)
+//   target "pyq"       → class_<10|12>_pyq_questions  (exam_year text: the year, or 'Maybe', question_type 'objective', solution in answer_text_en/hi)
 //
 // Diagrams are stored as image FILES in Supabase Storage; the table row keeps only their public URL.
 // A row is matched by source_key (a fixed id the app gives each question), so pressing the button again
@@ -90,7 +90,6 @@ function checkRow(r, target) {
   if (!UUID.test(String(r?.source_key || ''))) throw new UserError(`${label}: source_key galat hai`);
   if (!/^[ABCD]$/.test(r.correct_option)) throw new UserError(`${label}: correct option A/B/C/D nahi hai`);
   if (!clean(r.subject).trim()) throw new UserError(`${label}: subject khali hai`);
-  if (target === 'pyq' && !yearOf(r.exam_year)) throw new UserError(`${label}: year nahi mila (PYQ me year number zaroori hai)`);
 }
 
 async function toDbRow(sb, r, target) {
@@ -99,12 +98,12 @@ async function toDbRow(sb, r, target) {
   for (const c of TEXT_COLS) row[c] = clean(r[c]);
   row.correct_option = r.correct_option;
   if (target === 'pyq') {
-    row.exam_year = yearOf(r.exam_year);
+    row.exam_year = yearOf(r.exam_year) ? String(yearOf(r.exam_year)) : 'Maybe'; // no year in the PDF → 'Maybe'
     row.question_type = 'objective';
     row.answer_text_en = clean(r.solution_short_en);
     row.answer_text_hi = clean(r.solution_short_hi);
   } else {
-    row.exam_year = clean(r.exam_year, 100);
+    row.exam_year = clean(r.exam_year, 100) || 'Maybe'; // no year printed → 'Maybe'
     row.solution_short_en = clean(r.solution_short_en);
     row.solution_short_hi = clean(r.solution_short_hi);
   }

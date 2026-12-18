@@ -33,7 +33,7 @@ alter table public.class_12_questions add column if not exists diagram_svg text;
 alter table public.class_12_questions add column if not exists diagram_spec jsonb;       -- approved clean graph (JSON)
 create unique index if not exists questions_source_key_key on public.class_12_questions (source_key);
 
--- PYQ: the app fills exam_year (number), question_type = 'objective', solution → answer_text_en / answer_text_hi; marks keeps its default (1)
+-- PYQ: the app fills exam_year (the year, or 'Maybe' when the PDF has none — see step 3b), question_type = 'objective', solution → answer_text_en / answer_text_hi; marks keeps its default (1)
 alter table public.class_12_pyq_questions add column if not exists source_key uuid;
 alter table public.class_12_pyq_questions add column if not exists chapter_name_en text;     -- chapter you confirm before saving
 alter table public.class_12_pyq_questions add column if not exists chapter_name_hi text;
@@ -49,6 +49,20 @@ create unique index if not exists pyq_questions_source_key_key on public.class_1
 -- 3) Class 10 tables: same columns, defaults, checks, indexes and id counter style as class 12 (empty)
 create table if not exists public.class_10_questions (like public.class_12_questions including all);
 create table if not exists public.class_10_pyq_questions (like public.class_12_pyq_questions including all);
+
+-- 3b) PYQ exam_year: number → text, so a question without a year can be saved as 'Maybe'.
+--     Old rows keep their year (2019 → '2019'). Indexes on exam_year are rebuilt automatically.
+--     Your student app must now treat exam_year as text (sort/filter it as text, or skip 'Maybe').
+do $$
+declare t text;
+begin
+  foreach t in array array['class_12_pyq_questions', 'class_10_pyq_questions'] loop
+    if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = t
+               and column_name = 'exam_year' and data_type <> 'text') then
+      execute format('alter table public.%I alter column exam_year type text using exam_year::text', t);
+    end if;
+  end loop;
+end $$;
 
 -- New tables are locked like this: anyone may READ, only the server (service key, used by Learniq) may write.
 -- (If your class 12 tables have other rules, copy those rules to the class 10 tables instead.)

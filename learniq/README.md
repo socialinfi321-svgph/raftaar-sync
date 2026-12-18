@@ -21,8 +21,11 @@ After all pages are done, the app goes through the questions in reading order (p
   "Iron / लोहा" becomes "Iron", and "लोहा" goes to the Hindi field if that is empty. A Hindi field "Iron / लोहा"
   next to English "Iron" becomes "लोहा". Only " / " with spaces around it is split, so 1/2 and km/h stay as they are.
   The same cleaning runs again when you approve or edit a question.
-- A question is **saved only if the solver's answer equals the printed answer** and every check passes.
-  Everything else goes to **Review** with the reason. The answer is never changed automatically.
+- The **answer printed in the PDF is always the answer**; Gemini only writes the explanation (English + Hindi).
+  If Gemini's blind answer differs from the PDF, the question is solved again with the PDF answer given, and that
+  explanation is saved. The answer is never changed.
+- **Every question with a diagram goes to Review**, as does any question failing a check (no answer in the PDF,
+  no explanation, missing text…).
 
 ## Sending to the real Supabase
 Question Bank → **Supabase mein bhejo**. The app first asks two things:
@@ -34,9 +37,11 @@ Together they pick the table:
 | 12th | `class_12_questions` | `class_12_pyq_questions` |
 | 10th | `class_10_questions` | `class_10_pyq_questions` |
 
-- Questions tables: exam_year as text, solution in `solution_short_en/hi`.
-- PYQ tables: exam_year as a number, `question_type = 'objective'`, solution in `answer_text_en/hi`. If a question has
-  no year, the app asks for one (pre-filled when the PDF's file name has a year, e.g. `2019.pdf`).
+- Questions tables: exam_year as printed (e.g. `NEET 2019`), or `Maybe` when the PDF has no year for that question;
+  solution in `solution_short_en/hi`.
+- PYQ tables: exam_year is text (schema.sql changes the column from number to text; old rows keep their year):
+  the year (e.g. `2019`), or `Maybe` when none was found. `question_type = 'objective'`, solution in `answer_text_en/hi`.
+  Before saving, a year can be typed for questions without one (pre-filled when the file name has a year, e.g. `2019.pdf`).
 
 Then it shows, per PDF and chapter, the **subject and chapter read from the PDF**. You can change them, and nothing is
 saved until you press **"Haan, sahi hai — … save karo"**. What was sent is tracked per table.
