@@ -27,6 +27,27 @@ After all pages are done, the app goes through the questions in reading order (p
 - **Every question with a diagram goes to Review**, as does any question failing a check (no answer in the PDF,
   no explanation, missing text…).
 
+## Review page
+
+- **Gemini se theek karo** (one question) / **Sab Gemini se theek karo** (all): Gemini reads that question again
+  from its PDF page (and the next page), copying English and Hindi as printed, then writes the explanation
+  (English + Hindi) for the PDF answer. Two Gemini calls per question. The answer is never changed; text the
+  re-read returns empty keeps its old value. The question stays in Review with its new reasons.
+- **Sab approve karo**: every held question that has an answer goes to the Question Bank (local). From there
+  **Supabase mein bhejo** sends them to the real database. Questions without an answer stay in Review.
+
+## Formulas (book-like display)
+
+- Every mathematical expression is saved as **LaTeX inside single dollar signs**, in questions, options and
+  explanations: `Answer is $\frac{3\pi}{2}$ m`. Text outside `$…$` is ordinary text. Chemistry stays Unicode
+  (`H₂O`, `2H₂ + O₂ → 2H₂O`).
+- Code (`src/math.js`, no AI) adds missing `$` signs (`\frac{3\pi}{2}` → `$\frac{3\pi}{2}$`) and turns `$$…$$`,
+  `\(…\)`, `\[…\]` into `$…$`. A formula KaTeX cannot read, or an odd number of `$`, sends the question to Review.
+- This admin panel draws formulas with KaTeX (Review, Test screen, Print).
+- **Student app:** show these fields with KaTeX too, splitting the text on `$`. Odd pieces are formulas.
+  - Web: `katex.renderToString(piece, { throwOnError: false })` and `import "katex/dist/katex.min.css"`.
+  - React Native: `react-native-katex`, or KaTeX inside a WebView.
+
 ## Sending to the real Supabase
 Question Bank → **Supabase mein bhejo**. The app first asks two things:
 **"Ye questions kis class ke hain?"** (10th / 12th) and **"Ye questions kahan save karne hain: Questions ya PYQ?"**

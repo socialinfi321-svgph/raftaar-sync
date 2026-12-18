@@ -23,6 +23,7 @@
 import { db, emptyQuestion } from "./db.js";
 import { callGemini, runPool, resetLimiter, stopAll, limiterStats, limits, FatalError } from "./gemini.js";
 import { openPdf } from "./pdf.js";
+import { fixMath, mathProblem, withoutMath } from "./math.js";
 
 export const DEFAULT_MODEL = "gemini-2.5-flash";
 export const RETIRED_MODELS = ["gemini-2.5-pro"]; // closed to new API users
@@ -65,8 +66,9 @@ COPY WHAT IS PRINTED — NEVER TRANSLATE
 - The PDF prints each question in English AND Hindi. Copy the English into the _en fields and the Hindi into the _hi fields, each EXACTLY as printed. Never translate, rewrite or fill one language from the other. If a language is really not printed for a question, leave its fields "".
 - printed_language: "both" if the question is printed in both languages, "en" if only in English, "hi" if only in Hindi.
 - An option printed as "English / Hindi" on one line: the English part goes only into _en, the Hindi part only into _hi. Never put both parts in one field and never write a part twice.
-- Copy EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). Sub/superscripts as Unicode (SiO₂, Fe³⁺, 10⁻³, m²). No LaTeX, no markdown, no option labels like "(A)" or "1." inside option text.
-- Chemical equations and reactions are TEXT, never a figure: write them in Unicode inside the question or option (e.g. 2H₂ + O₂ → 2H₂O, N₂ + 3H₂ ⇌ 2NH₃).
+- Copy EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). No markdown, no option labels like "(A)" or "1." inside option text.
+- MATH: write every mathematical expression (fractions, roots, powers, indices, integrals, sums, limits, vectors, matrices, trigonometric/log expressions, formulas with Greek letters) as LaTeX INSIDE SINGLE DOLLAR SIGNS, e.g. $\\frac{3\\pi}{2}$, $\\sqrt{2gh}$, $2\\times10^{-3}$ m, $\\vec{F}=m\\vec{a}$, $\\int_0^1 x\\,dx$. Never write LaTeX without the $ signs, never use $$, \\( \\) or \\[ \\]. Words, plain numbers and units stay normal text outside the $ signs. The Hindi fields use the same formula as the English fields.
+- Chemistry stays Unicode text, never LaTeX: formulas and ions (SiO₂, Fe³⁺, SO₄²⁻) and equations or reactions, which are TEXT, never a figure (e.g. 2H₂ + O₂ → 2H₂O, N₂ + 3H₂ ⇌ 2NH₃).
 - Never write your own comments, reasoning or notes (such as "Wait, let's look") in any field.
 
 STRUCTURE
@@ -87,7 +89,7 @@ const EXPLAIN_SCHEMA = obj({
   answers: { type: "ARRAY", items: obj({ index: INT, solution_en: STR, solution_hi: STR }, ["index", "solution_en", "solution_hi"]) }
 }, ["answers"]);
 
-const EXPLANATION_STYLE = `solution_en: a short step-by-step explanation in English (2–4 short lines: the key formula or fact, the working, and why that option is right). solution_hi: the same explanation in natural NCERT Hindi (digits 0–9). Both are required.`;
+const EXPLANATION_STYLE = `solution_en: a short step-by-step explanation in English (2–4 short lines: the key formula or fact, the working, and why that option is right). solution_hi: the same explanation in natural NCERT Hindi (digits 0–9). Both are required. Write every mathematical expression as LaTeX inside single dollar signs (e.g. $\\frac{3\\pi}{2}$, $v=\\sqrt{2gh}$); chemistry formulas and reactions stay Unicode text (H₂O, 2H₂ + O₂ → 2H₂O).`;
 
 const SOLVE_RULES = `
 Solve each MCQ above yourself. You get only the question, its four options and, where given, its figure. Work it out from first principles (physics / chemistry / maths / biology) and only then choose.
@@ -127,6 +129,7 @@ const dedupeParts = s => {
 // Hindi field "Iron / लोहा" with English "Iron" → "लोहा". Returns a new object.
 export function fixRepeats(row) {
   const q = { ...row };
+  for (const f of TEXT_FIELDS) if (typeof q[f] === "string") q[f] = fixMath(q[f]); // bare LaTeX gets its $ signs
   for (const k of ["a", "b", "c", "d"]) {
     const E = `option_${k}_en`, H = `option_${k}_hi`;
     let en = dedupeParts(q[E]), hi = dedupeParts(q[H]);
@@ -157,7 +160,7 @@ const normChapter = s => clean(s).toLowerCase().replace(/^(chapter|unit|ch\.?|�
 
 function untranslatedFields(q) {
   return PAIRS.flatMap(([e, h]) => {
-    const E = q[e] || "", H = q[h] || "";
+    const E = withoutMath(q[e] || ""), H = withoutMath(q[h] || ""); // formulas are the same in both languages
     if (hasWords(E) && !HAS_DEV.test(H)) return [h];
     if (/[ऀ-ॿ]{3,}/.test(H) && !/[A-Za-z]/.test(E)) return [e];
     return [];
@@ -205,10 +208,28 @@ function codeChecks(q) {
   else if (!q.diagram && !q.option_diagram && MENTIONS_FIGURE.test(text)) issues.push("Question mein figure/graph ka zikr hai par figure nahi mila");
   if (q.options_are_figures && !q.option_diagram) issues.push("Options figure the par crop nahi hue");
   if (MENTIONS_EQUATION.test(text) && !HAS_EQUATION.test(text) && !q.diagram) issues.push("Question mein equation ka zikr hai par equation text mein nahi hai");
+  const badMath = SRC_FIELDS.map(f => [f, mathProblem(q[f])]).filter(([, m]) => m);
+  if (badMath.length) issues.push(`Formula theek nahi (${badMath.map(([f, m]) => `${f}: ${m}`).join("; ")})`);
   const left = untranslatedFields(q);
   if (left.length) issues.push(`English/Hindi text PDF se poora nahi mila (${left.join(", ")})`);
   const bad = PAIRS.filter(([e, h]) => q[e] && q[h] && numbersIn(q[e]) !== numbersIn(q[h])).map(([e]) => e.replace("_en", ""));
   if (bad.length) issues.push(`Hindi aur English mein numbers alag hain (${bad.join(", ")})`);
+  return issues;
+}
+
+const DIAGRAM_REASON = "Diagram wala question — diagram aur text check karke approve karo";
+// Sets the answer (always the PDF's) and the explanation on q; returns the reasons it must stay in Review.
+function answerChecks(q, key, sol) {
+  const issues = [];
+  if (!key) issues.push("PDF mein is question ka answer nahi mila");
+  if (q.diagram || q.option_diagram || q.has_figure || q.options_are_figures) issues.push(DIAGRAM_REASON);
+  if (key && !sol) issues.push("Explanation nahi bani (Gemini ne jawab nahi diya)");
+  else if (sol && (!sol.solution_en || !sol.solution_hi)) issues.push("Explanation English aur Hindi dono mein nahi bani");
+  q.correct_option = key; // always the printed answer
+  q.solution_short_en = fixMath(sol?.solution_en || "");
+  q.solution_short_hi = fixMath(sol?.solution_hi || "");
+  const solMath = [q.solution_short_en, q.solution_short_hi].map(mathProblem).filter(Boolean);
+  if (solMath.length) issues.push(`Explanation mein formula theek nahi (${solMath.join("; ")})`);
   return issues;
 }
 
@@ -483,15 +504,9 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     const issues = codeChecks(q);
     if (q.contFail) issues.push(q.contFail);
     if (q.printed_answer && fromTable && q.printed_answer !== fromTable) issues.push(`PDF mein do alag answer: question ke saath ${q.printed_answer}, answer key mein ${fromTable}`);
-    if (!key) issues.push("PDF mein is question ka answer nahi mila");
-    if (q.diagram || q.option_diagram || q.has_figure || q.options_are_figures) issues.push("Diagram wala question — diagram aur text check karke approve karo");
     const sol = q.ai && q.ai.answer === key ? q.ai : q.explained?.answer === key ? q.explained : null;
-    if (key && !sol) issues.push("Explanation nahi bani (Gemini ne jawab nahi diya)");
-    else if (sol && (!sol.solution_en || !sol.solution_hi)) issues.push("Explanation English aur Hindi dono mein nahi bani");
+    issues.push(...answerChecks(q, key, sol));
     q.key = key; q.issues = issues;
-    q.correct_option = key; // always the printed answer
-    q.solution_short_en = sol?.solution_en || "";
-    q.solution_short_hi = sol?.solution_hi || "";
   }
 
   /* ------------------------------- save ------------------------------- */
@@ -563,4 +578,62 @@ export async function approvePending({ item, answer, edits = {} }) {
   const im = await db.imports.get(item.import_id);
   if (im) await db.imports.update(im.id, { count: (im.count || 0) + 1, held: Math.max(0, (im.held || 1) - 1) });
   return { id, warnings: TEXT_FIELDS.filter(f => !clean(row[f])).length ? ["Kuch text field abhi bhi khali hain"] : [] };
+}
+
+/* ================= ADMIN: "Gemini se theek karo" for a held question ================= */
+// Gemini reads that question again from its PDF page (and the next page, in case it continues there), copying
+// English and Hindi exactly as printed, then writes the explanation for the PDF answer. The answer is never
+// changed: it stays the PDF's (only when the PDF answer was not found before, the re-read printed answer is used).
+// Fields the re-read returns empty keep their old text; a figure is cropped only if there was none.
+// Updates the held question in place (it stays in Review) and returns its new reasons.
+export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
+  const item = await db.pending_questions.get(itemId);
+  if (!item) throw new Error("Ye question ab Review mein nahi hai.");
+  const d = item.data;
+  const q = { ...d, page: Math.max(0, (Number(d.page) || 1) - 1), printed_lang: d.printed_lang || "both", diagram: d.diagram || "", option_diagram: d.option_diagram || "",
+    has_figure: !!d.diagram, options_are_figures: !!d.option_diagram };
+  const notes = [];
+  let pdfKey = "";
+  const im = await db.imports.get(item.import_id);
+  if (im?.file_blob && d.page) {
+    const blob = im.file_blob instanceof Blob ? im.file_blob : new Blob([im.file_blob]);
+    const pdf = await openPdf(new Uint8Array(await blob.arrayBuffer()));
+    const p = q.page, span = p + 1 < pdf.pageCount ? 2 : 1;
+    const out = await callGemini({ key, model, schema: PAGE_SCHEMA, thinking: "low", parts: [
+      { text: `PAGES ${p + 1}–${p + span} of ${pdf.pageCount}:` }, pdfPart(await pdf.chunk(p, p + span)),
+      { text: `TASK: Read question ${d.question_number || ""}${d.chapter_name_en ? ` (chapter "${d.chapter_name_en}")` : ""} again, very carefully. It starts on the first page given and may continue on the next page. Return ONLY that one question, complete: its text and all four options in English and in Hindi exactly as printed, printed answer, exam year and figure. Ignore every other question.\n${PAGE_RULES}` }] });
+    const r = (out.questions || []).find(x => qNum(x) === qNum(d)) || (out.questions?.length === 1 ? out.questions[0] : null);
+    if (r) {
+      const n = normalize(r, p, span);
+      SRC_FIELDS.forEach(f => { if (n[f]) q[f] = n[f]; });
+      q.printed_lang = n.printed_lang;
+      if (!q.exam_year && n.exam_year) q.exam_year = n.exam_year;
+      pdfKey = n.printed_answer;
+      if (n.has_figure && !q.diagram) { try { q.diagram = await pdf.crop(n.figure_page, n.figure_box); } catch { notes.push("Figure crop nahi hua"); } }
+      if (n.options_are_figures && !q.option_diagram) { try { q.option_diagram = await pdf.crop(n.figure_page, n.options_box); } catch { notes.push("Option figures crop nahi hue"); } }
+      q.has_figure = !!(q.diagram || n.has_figure); q.options_are_figures = !!(q.option_diagram || n.options_are_figures);
+    } else notes.push("PDF page par ye question dobara nahi mila (purana text rakha)");
+  } else notes.push("Is question ki PDF ya page nahi mila (sirf explanation dobara likhi)");
+
+  const answer = item.printed_answer || pdfKey; // the PDF's answer, never Gemini's
+  let sol = null;
+  if (answer) {
+    const payload = [{ index: 0, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q), correct_option: answer }];
+    const figs = [...(q.diagram ? [{ text: "FIGURE for index 0:" }, imgPart(q.diagram)] : []), ...(q.option_diagram ? [{ text: "OPTION FIGURES (A)–(D) for index 0:" }, imgPart(q.option_diagram)] : [])];
+    const r = await callGemini({ key, model, schema: EXPLAIN_SCHEMA, thinking: "low", parts: [{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: EXPLAIN_RULES }] });
+    const a = (r?.answers || [])[0];
+    if (a) sol = { answer, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
+  }
+  const fixed = fixRepeats(q);
+  const reasons = [...codeChecks(fixed), ...answerChecks(fixed, answer, sol), ...notes,
+    ...(item.reasons || []).filter(r => /do alag answer/.test(r))]; // a conflict inside the PDF stays for you to decide
+  const data = { ...d };
+  [...TEXT_FIELDS, "exam_year", "correct_option", "printed_lang", "diagram", "option_diagram"].forEach(f => { data[f] = fixed[f] ?? data[f]; });
+  if (data.diagram !== d.diagram) { data.diagram_svg = ""; data.diagram_spec = ""; }
+  await db.pending_questions.update(itemId, {
+    data, reasons, printed_answer: answer || "", locked: lockedFor(fixed.printed_lang),
+    ai_answer: sol ? answer : item.ai_answer || "", ai_reason: sol ? [fixed.solution_short_en, fixed.solution_short_hi].filter(Boolean).join(" · ") : item.ai_reason || "",
+    fixed_at: new Date().toISOString()
+  });
+  return { reasons, answer };
 }

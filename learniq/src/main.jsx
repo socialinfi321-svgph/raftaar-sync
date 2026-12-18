@@ -2,12 +2,21 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles } from "lucide-react";
 import { db, COLUMNS, sortQuestions } from "./db.js";
-import { sleep, configureLimiter } from "./gemini.js";
+import { sleep, configureLimiter, runPool } from "./gemini.js";
 import { openPdf } from "./pdf.js";
-import { runPipeline, approvePending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
+import { runPipeline, approvePending, fixPending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
 import { sendToSupabase, checkSupabase, groupsToConfirm, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
 import { makeCleanDiagram, svgUrl, shownDiagram } from "./diagram.js";
+import { splitMath, renderTex, mathHtml } from "./math.js";
+import "katex/dist/katex.min.css";
 import "./style.css";
+
+// Text with formulas in $…$: text stays text, each formula is drawn by KaTeX (like the book).
+function MathText({ text }) {
+  const parts = splitMath(text);
+  if (parts.length === 1 && !parts[0].math) return <>{parts[0].text}</>;
+  return <>{parts.map((p, i) => p.math ? <span key={i} dangerouslySetInnerHTML={{ __html: renderTex(p.text) }} /> : <React.Fragment key={i}>{p.text}</React.Fragment>)}</>;
+}
 
 const fmtTime = s => [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map(n => String(n).padStart(2, "0")).join(":");
 const optText = (q, k, lang) => q[`option_${k.toLowerCase()}_${lang}`] || q[`option_${k.toLowerCase()}_${lang === "en" ? "hi" : "en"}`] || "";
@@ -125,6 +134,49 @@ function App() {
       await refresh();
     } catch (e) { flash(`Approve fail: ${e.message.slice(0, 160)}`); throw e; }
   }
+  // "Gemini se theek karo": read the question again from its PDF page + explanation for the PDF answer
+  const [fixing, setFixing] = useState(() => new Set());
+  const [reviewBusy, setReviewBusy] = useState("");
+  async function fixOne(id) {
+    setFixing(f => new Set(f).add(id));
+    try { return await fixPending({ itemId: id, key: geminiKey, model: modelName }); }
+    finally { setFixing(f => { const n = new Set(f); n.delete(id); return n; }); }
+  }
+  async function fixReview(item) {
+    configureLimiter({ rpm, maxInFlight: parallel });
+    try {
+      const r = await fixOne(item.id);
+      flash(`Q${item.question_number || ""}: ${r.reasons.length ? `theek kiya · abhi bhi dekhna: ${r.reasons[0]}` : "theek ho gaya, koi dikkat nahi bachi"}`);
+    } catch (e) { flash(`Gemini se theek nahi hua: ${String(e.message).slice(0, 160)}`); }
+    await refresh();
+  }
+  async function fixAllReview() {
+    const ids = pending.map(p => p.id);
+    if (!ids.length || !confirm(`${ids.length} questions Gemini se dobara padhwa kar theek karein?\nHar question = 2 Gemini calls. Answer PDF wala hi rahega.`)) return;
+    configureLimiter({ rpm, maxInFlight: parallel });
+    let done = 0, failed = 0;
+    setReviewBusy(`Theek ho rahe hain 0/${ids.length}`);
+    try {
+      await runPool(ids, Math.max(1, parallel), async id => {
+        try { await fixOne(id); } catch (e) { if (e.fatal) throw e; failed++; }
+        done++; setReviewBusy(`Theek ho rahe hain ${done}/${ids.length}`);
+      });
+      flash(`${done - failed} questions theek kiye${failed ? ` · ${failed} fail (dobara try karo)` : ""}. Ab check karke "Sab approve karo" dabao.`);
+    } catch (e) { flash(`Ruk gaya: ${String(e.message).slice(0, 160)}`); }
+    setReviewBusy(""); await refresh();
+  }
+  // all held questions with an answer → Question Bank (then "Supabase mein bhejo" sends them to the real database)
+  async function approveAllReview() {
+    const ready = pending.filter(p => p.printed_answer || p.ai_answer), skip = pending.length - ready.length;
+    if (!ready.length) return flash("Kisi question ka answer nahi hai — pehle answer chuno.");
+    if (!confirm(`${ready.length} questions Question Bank mein daal dein?${skip ? `\n${skip} bina answer wale Review mein hi rahenge.` : ""}\nDiagram wale bhi jayenge — unke diagram dekh liye hain na?`)) return;
+    setReviewBusy("Approve ho rahe hain…");
+    let n = 0;
+    try { for (const it of ready) { await approvePending({ item: it, answer: it.printed_answer || it.ai_answer }); n++; } }
+    catch (e) { flash(`Approve beech mein ruka: ${String(e.message).slice(0, 160)}`); }
+    setReviewBusy(""); await refresh();
+    if (n) flash(`${n} questions Question Bank mein aa gaye. Asli database ke liye "Supabase mein bhejo" dabao.`);
+  }
   async function reject(item) {
     if (!confirm(`Q${item.question_number} ko hata dein? Yeh question bank mein nahi jayega.`)) return;
     await db.pending_questions.delete(item.id); await refresh();
@@ -153,16 +205,16 @@ function App() {
     const langs = lang === "both" ? ["en", "hi"] : [lang];
     const t = (q, f, l) => q[`${f}_${l}`] || q[`${f}_${l === "en" ? "hi" : "en"}`] || "";
     const items = list.map((q, i) => {
-      const qHtml = langs.map(l => `<div class="qt ${l}">${esc(t(q, "question_text", l))}</div>`).join("");
+      const qHtml = langs.map(l => `<div class="qt ${l}">${mathHtml(t(q, "question_text", l))}</div>`).join("");
       const fig = shownDiagram(q);
       const img = (fig ? `<img class="dg" src="${fig}" alt="figure">` : "") + (q.option_diagram ? `<img class="dg" src="${q.option_diagram}" alt="options">` : "");
       const opts = ["a", "b", "c", "d"].map(k => {
-        const uniq = [...new Set(langs.map(l => esc(t(q, `option_${k}`, l))).filter(Boolean))].join(" <span class='sep'>/</span> ");
+        const uniq = [...new Set(langs.map(l => mathHtml(t(q, `option_${k}`, l))).filter(Boolean))].join(" <span class='sep'>/</span> ");
         if (!uniq) return "";
         const ok = answers === "inline" && q.correct_option === k.toUpperCase();
         return `<div class="opt ${ok ? "ok" : ""}"><b>(${k.toUpperCase()})</b> ${uniq}${ok ? " ✔" : ""}</div>`;
       }).join("");
-      const sol = [...new Set(langs.map(l => esc(t(q, "solution_short", l))).filter(Boolean))];
+      const sol = [...new Set(langs.map(l => mathHtml(t(q, "solution_short", l))).filter(Boolean))];
       const solHtml = answers === "inline" ? `<div class="sol"><b>${lang === "hi" ? "उत्तर" : "Answer"}: ${q.correct_option}</b>${sol.length ? " — " + sol.join("<br>") : ""}</div>` : "";
       return `<div class="q"><div class="qh"><span class="n">Q${i + 1}.</span>${q.exam_year ? `<span class="yr">${esc(q.exam_year)}</span>` : ""}</div>${qHtml}${img}<div class="opts">${opts}</div>${solHtml}</div>`;
     }).join("");
@@ -179,7 +231,7 @@ body{font-family:'Noto Sans','Noto Sans Devanagari',sans-serif;color:#111;font-s
 h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:#555;font-size:9.5pt;margin-bottom:14px;padding-bottom:10px;border-bottom:2px solid #111}
 .q{break-inside:avoid;padding:9px 0 10px;border-bottom:1px solid #ddd}
 .qh{display:flex;gap:8px;align-items:center;margin-bottom:3px}.n{font-weight:700}.yr{font-size:8.5pt;color:#8a5d06;background:#fff6dc;border:1px solid #f0dfa6;border-radius:3px;padding:0 5px}
-.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'Noto Sans Devanagari',sans-serif;font-weight:600;margin-top:2px}
+math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'Noto Sans Devanagari',sans-serif;font-weight:600;margin-top:2px}
 .qt.en+.qt.hi{font-weight:500;color:#333}
 .dg{display:block;max-width:60%;max-height:220px;margin:8px 0 4px;border:1px solid #eee}
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:3px 18px;margin-top:6px}.opt{line-height:1.45}.opt b{font-weight:600}.opt.ok{color:#11733d;font-weight:600}.sep{color:#999}
@@ -315,8 +367,12 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       </section>}
 
       {page === "review" && <section className="content">
-        <div className="page-heading"><div><div className="eyebrow">ADMIN PANEL · REVIEW</div><h2>Questions jinpe aapka faisla chahiye</h2><p>Yahan wo questions hain jinme diagram hai, PDF mein answer nahi tha, explanation nahi bani, ya koi check fail hua (khali/same option, figure nahi mila, English/Hindi text PDF mein nahi mila). Answer PDF wala hi hai — check karo, zarurat ho to text ya figure theek karo, aur Approve karo.</p></div></div>
-        {pending.length ? <div className="review-list">{pending.map(it => <ReviewCard key={it.id} item={it} onApprove={approve} onReject={reject} diagramProps={diagramProps} />)}</div>
+        <div className="page-heading"><div><div className="eyebrow">ADMIN PANEL · REVIEW</div><h2>Questions jinpe aapka faisla chahiye</h2><p>Yahan wo questions hain jinme diagram hai, PDF mein answer nahi tha, explanation nahi bani, ya koi check fail hua (khali/same option, figure nahi mila, English/Hindi text PDF mein nahi mila). Answer PDF wala hi hai. "Gemini se theek karo" se Gemini PDF se question dobara padh kar text, Hindi, formula aur explanation theek karta hai (answer nahi badalta). Phir check karke Approve karo, ya "Sab approve karo".</p></div>
+          {pending.length > 0 && <div className="review-bulk">
+            <button className="soft-btn" disabled={!!reviewBusy || busy} onClick={fixAllReview}><Sparkles size={15} /> {reviewBusy.startsWith("Theek") ? reviewBusy : "Sab Gemini se theek karo"}</button>
+            <button className="primary-btn" disabled={!!reviewBusy || fixing.size > 0} onClick={approveAllReview}><CheckCircle2 size={16} /> {reviewBusy.startsWith("Approve") ? reviewBusy : `Sab approve karo (${pending.length})`}</button>
+          </div>}</div>
+        {pending.length ? <div className="review-list">{pending.map(it => <ReviewCard key={`${it.id}:${it.fixed_at || ""}`} item={it} onApprove={approve} onReject={reject} onFix={fixReview} fixing={fixing.has(it.id)} diagramProps={diagramProps} />)}</div>
           : <div className="empty-test"><CheckCircle2 size={34} /><h3>Review ke liye kuch nahi hai</h3><p>Saare questions save ho chuke hain.</p></div>}
       </section>}
 
@@ -510,7 +566,7 @@ function CropModal({ importId, page, title, onSave, onClose }) {
 }
 
 /* ============================ REVIEW CARD ============================ */
-function ReviewCard({ item, onApprove, onReject, diagramProps }) {
+function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) {
   const [data, setData] = useState(item.data);
   const [answer, setAnswer] = useState(item.printed_answer || item.ai_answer || "");
   const [editMode, setEditMode] = useState(false);
@@ -528,6 +584,7 @@ function ReviewCard({ item, onApprove, onReject, diagramProps }) {
     <div className="review-top">
       <b>Q{item.question_number || item.seq + 1}</b><span className="review-file">{item.file_name} · {data.chapter_name_en}{data.page ? ` · page ${data.page}` : ""}</span>
       <div className="review-actions">
+        <button className="icon-btn" disabled={fixing || busy} onClick={() => onFix(item)}><Sparkles size={13} /> {fixing ? "Gemini theek kar raha hai…" : item.fixed_at ? "Gemini se dobara theek karo" : "Gemini se theek karo"}</button>
         <button className="icon-btn" onClick={() => setEditMode(!editMode)}><Pencil size={13} /> {editMode ? "Edit band" : "Text edit"}</button>
         <button className="icon-btn danger" onClick={() => onReject(item)} disabled={busy}><Trash2 size={13} /> Hatao</button>
       </div>
@@ -535,8 +592,8 @@ function ReviewCard({ item, onApprove, onReject, diagramProps }) {
     <div className="review-reasons">{(item.reasons || []).map((r, i) => <span key={i}><AlertCircle size={13} /> {r}</span>)}</div>
 
     {editMode ? <div className="edit-grid review-edit">{SRC_FIELDS.map(f => <label key={f} className={f.startsWith("question") ? "span2" : ""}>{f}{(item.locked || []).includes(f) ? " · PDF mein chhapa" : ""}{f.startsWith("question") ? <textarea value={v(f)} onChange={e => setEdits({ ...edits, [f]: e.target.value })} /> : <input value={v(f)} onChange={e => setEdits({ ...edits, [f]: e.target.value })} />}</label>)}</div> : <>
-      {v("question_text_en") && <p className="review-q">{v("question_text_en")}</p>}
-      {v("question_text_hi") && <p className="review-q hi">{v("question_text_hi")}</p>}
+      {v("question_text_en") && <p className="review-q"><MathText text={v("question_text_en")} /></p>}
+      {v("question_text_hi") && <p className="review-q hi"><MathText text={v("question_text_hi")} /></p>}
     </>}
     <DiagramTools row={data} onPatch={patchDiagram} {...diagramProps} />
 
@@ -544,18 +601,18 @@ function ReviewCard({ item, onApprove, onReject, diagramProps }) {
       const en = v(`option_${k.toLowerCase()}_en`), hi = v(`option_${k.toLowerCase()}_hi`);
       return <button key={k} className={`review-opt ${answer === k ? "chosen" : ""}`} onClick={() => setAnswer(k)}>
         <span className="t-letter">{k}</span>
-        <span className="review-otext">{en}{en && hi && en !== hi ? <><br /><span className="hi">{hi}</span></> : !en ? <span className="hi">{hi}</span> : null}</span>
+        <span className="review-otext"><MathText text={en} />{en && hi && en !== hi ? <><br /><span className="hi"><MathText text={hi} /></span></> : !en ? <span className="hi"><MathText text={hi} /></span> : null}</span>
         <span className="review-tags">
           {item.printed_answer === k && <em className="tag-pdf">PDF</em>}
           {item.ai_answer === k && <em className="tag-ai">Solver</em>}
         </span>
       </button>;
     })}</div>
-    {item.ai_reason && <p className="review-reason"><b>Explanation ({item.ai_answer}):</b> {item.ai_reason}</p>}
+    {item.ai_reason && <p className="review-reason"><b>Explanation ({item.ai_answer}):</b> <MathText text={item.ai_reason} /></p>}
 
     <div className="review-foot">
       <span>{answer ? `Final answer: ${answer}` : "Pehle sahi answer chuno"}</span>
-      <button className="primary-btn" disabled={!answer || busy} onClick={go}>{busy ? <><span className="spinner" /> Save…</> : <><CheckCircle2 size={16} /> Approve &amp; add</>}</button>
+      <button className="primary-btn" disabled={!answer || busy || fixing} onClick={go}>{busy ? <><span className="spinner" /> Save…</> : <><CheckCircle2 size={16} /> Approve &amp; add</>}</button>
     </div>
   </div>;
 }
@@ -616,7 +673,7 @@ function TestScreen({ test, setTest }) {
     </div>
     <main className="t-body">
       <div className="t-row"><span className="t-qchip">QUESTION {idx + 1}</span><button className="t-lang" onClick={() => upd({ lang: lang === "en" ? "hi" : "en" })}>{lang === "en" ? "ENG" : "HIN"}</button></div>
-      <h2 className={`t-question ${lang === "hi" ? "hi" : ""}`}>{qText(q, lang)}</h2>
+      <h2 className={`t-question ${lang === "hi" ? "hi" : ""}`}><MathText text={qText(q, lang)} /></h2>
       {fig && <img className="t-diagram" src={fig} alt="figure" />}
       {q.option_diagram && <img className="t-diagram" src={q.option_diagram} alt="option figures" />}
       <div className="t-chips"><span>+1.0 Marks</span>{q.exam_year && <span className="year">● {q.exam_year}</span>}</div>
@@ -626,12 +683,12 @@ function TestScreen({ test, setTest }) {
         if (reveal && k === q.correct_option) cls += " right";
         else if (chosen === k) cls += " wrong";
         return <button key={k} className={cls} disabled={reveal} onClick={() => upd({ answers: { ...answers, [q.id]: k } })}>
-          <span className="t-letter">{k}</span><span className={`t-otext ${lang === "hi" ? "hi" : ""}`}>{text}</span>
+          <span className="t-letter">{k}</span><span className={`t-otext ${lang === "hi" ? "hi" : ""}`}><MathText text={text} /></span>
           {reveal && k === q.correct_option && <CheckCircle2 size={20} className="t-ico ok" />}
           {chosen === k && k !== q.correct_option && <XCircle size={20} className="t-ico bad" />}
         </button>;
       })}</div>
-      {reveal && solText(q, lang) && <div className={`t-solution ${lang === "hi" ? "hi" : ""}`}><b>{lang === "hi" ? "हल" : "Solution"}</b><p>{solText(q, lang)}</p></div>}
+      {reveal && solText(q, lang) && <div className={`t-solution ${lang === "hi" ? "hi" : ""}`}><b>{lang === "hi" ? "हल" : "Solution"}</b><p><MathText text={solText(q, lang)} /></p></div>}
     </main>
     <footer className="t-foot">
       <button className="t-prev" disabled={idx === 0} onClick={() => upd({ idx: idx - 1 })}>Prev</button>

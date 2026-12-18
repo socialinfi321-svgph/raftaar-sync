@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "dexie": "^4.0.11",
+    "katex": "^0.16.47",
     "lucide-react": "^0.468.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
