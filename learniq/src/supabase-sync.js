@@ -7,7 +7,7 @@
  * Before sending, the admin chooses the class (10 / 12) and the kind (target), which together pick the table:
  *   class 12 + "questions" → public.class_12_questions      class 12 + "pyq" → public.class_12_pyq_questions
  *   class 10 + "questions" → public.class_10_questions      class 10 + "pyq" → public.class_10_pyq_questions
- *   (no year in the PDF: the admin may type one; left empty, "Maybe" is saved)
+ *   (exam_year only as printed with the question in the PDF; none → left empty, never guessed)
  * and confirms subject / chapter per group (one group = one PDF + chapter), pre-filled from the PDF.
  *
  * Only questions that are new or changed since the last send TO THAT TABLE go out (a hash per table is kept
@@ -81,19 +81,19 @@ export async function unsentQuestions(table) {
 }
 
 // Groups to confirm before sending: one per PDF + subject + chapter, pre-filled with what was read from the PDF.
-// noYear = questions without a year in their exam_year; yearGuess = a year in the PDF's file name, if any.
+// noYearIds = questions with no year printed with them (their exam_year stays empty).
 export async function groupsToConfirm(target, cls) {
   const groups = new Map();
   for (const it of await unsentQuestions(tableOf(target, cls))) {
     const k = [it.q.import_id ?? "", it.q.subject, it.q.chapter_name_en, it.q.chapter_name_hi].join("\u0001");
     if (!groups.has(k)) groups.set(k, { key: k, ids: [], noYearIds: [], file: it.file, subject: it.q.subject || "",
-      chapter_name_en: it.q.chapter_name_en || "", chapter_name_hi: it.q.chapter_name_hi || "", yearGuess: yearOf(it.file), year: "", noAnswer: 0 });
+      chapter_name_en: it.q.chapter_name_en || "", chapter_name_hi: it.q.chapter_name_hi || "", noAnswer: 0 });
     const g = groups.get(k);
     g.ids.push(it.id);
     if (!yearOf(it.q.exam_year)) g.noYearIds.push(it.id);
     if (!/^[ABCD]$/.test(it.q.correct_option || "")) g.noAnswer++;
   }
-  return [...groups.values()].map(g => ({ ...g, year: g.yearGuess ? String(g.yearGuess) : "" }));
+  return [...groups.values()];
 }
 
 // Problems that stop the send (shown to the admin before anything is saved).
@@ -108,13 +108,12 @@ export function confirmProblems(groups, target) {
   return out;
 }
 
-// Write the confirmed subject / chapter (and, for PYQ, the year for questions without one) to the local rows.
+// Write the confirmed subject / chapter to the local rows. The year is never filled in: only the PDF's own.
 export async function applyConfirmed(groups, target) {
   await db.transaction("rw", db.questions, async () => {
     for (const g of groups) {
       const patch = { subject: g.subject.trim(), chapter_name_en: g.chapter_name_en.trim(), chapter_name_hi: g.chapter_name_hi.trim() };
       for (const id of g.ids) await db.questions.update(id, patch);
-      if (target === "pyq" && yearOf(g.year)) for (const id of g.noYearIds) await db.questions.update(id, { exam_year: String(yearOf(g.year)) });
     }
   });
 }

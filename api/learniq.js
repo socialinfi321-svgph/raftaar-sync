@@ -4,8 +4,8 @@
 // Optional: LEARNIQ_BUCKET (default "question-diagrams").
 //
 // The table comes from class_level (10 / 12) and target:
-//   target "questions" → class_<10|12>_questions      (exam_year as text, 'Maybe' when none, solution in solution_short_en/hi)
-//   target "pyq"       → class_<10|12>_pyq_questions  (exam_year text: the year, or 'Maybe', question_type 'objective', solution in answer_text_en/hi)
+//   target "questions" → class_<10|12>_questions      (exam_year as printed with the question, '' when none, solution in solution_short_en/hi)
+//   target "pyq"       → class_<10|12>_pyq_questions  (exam_year text: the year printed with the question, '' when none, question_type 'objective', solution in answer_text_en/hi)
 //
 // Diagrams are stored as image FILES in Supabase Storage; the table row keeps only their public URL.
 // A row is matched by source_key (a fixed id the app gives each question), so pressing the button again
@@ -98,12 +98,12 @@ async function toDbRow(sb, r, target) {
   for (const c of TEXT_COLS) row[c] = clean(r[c]);
   row.correct_option = r.correct_option;
   if (target === 'pyq') {
-    row.exam_year = yearOf(r.exam_year) ? String(yearOf(r.exam_year)) : 'Maybe'; // no year in the PDF → 'Maybe'
+    row.exam_year = yearOf(r.exam_year) ? String(yearOf(r.exam_year)) : ''; // no year with the question → left empty
     row.question_type = 'objective';
     row.answer_text_en = clean(r.solution_short_en);
     row.answer_text_hi = clean(r.solution_short_hi);
   } else {
-    row.exam_year = clean(r.exam_year, 100) || 'Maybe'; // no year printed → 'Maybe'
+    row.exam_year = clean(r.exam_year, 100); // no year with the question → left empty
     row.solution_short_en = clean(r.solution_short_en);
     row.solution_short_hi = clean(r.solution_short_hi);
   }

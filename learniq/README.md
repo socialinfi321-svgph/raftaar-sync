@@ -37,11 +37,11 @@ Together they pick the table:
 | 12th | `class_12_questions` | `class_12_pyq_questions` |
 | 10th | `class_10_questions` | `class_10_pyq_questions` |
 
-- Questions tables: exam_year as printed (e.g. `NEET 2019`), or `Maybe` when the PDF has no year for that question;
+- Questions tables: exam_year as printed (e.g. `NEET 2019`), left empty when the PDF has no year with that question;
   solution in `solution_short_en/hi`.
 - PYQ tables: exam_year is text (schema.sql changes the column from number to text; old rows keep their year):
-  the year (e.g. `2019`), or `Maybe` when none was found. `question_type = 'objective'`, solution in `answer_text_en/hi`.
-  Before saving, a year can be typed for questions without one (pre-filled when the file name has a year, e.g. `2019.pdf`).
+  the year (e.g. `2019`), left empty when none is printed with the question. `question_type = 'objective'`, solution in `answer_text_en/hi`.
+  The year is never guessed (not from the file name, not typed for a whole group): only the PDF's own.
 
 Then it shows, per PDF and chapter, the **subject and chapter read from the PDF**. You can change them, and nothing is
 saved until you press **"Haan, sahi hai — … save karo"**. What was sent is tracked per table.

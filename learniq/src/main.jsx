@@ -218,7 +218,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
   const [sbTarget, setSbTarget] = useState(null); // "questions" | "pyq" — asked every time before saving
   const [sbClass, setSbClass] = useState(null);   // "10" | "12" — asked every time before saving
   const [sbStep, setSbStep] = useState("choose"); // "choose" (class + table) → "confirm"
-  const [sbGroups, setSbGroups] = useState(null); // one per PDF + chapter: subject / chapter (and year) to confirm
+  const [sbGroups, setSbGroups] = useState(null); // one per PDF + chapter: subject / chapter to confirm
   const sbTable = sbTarget && sbClass ? tableOf(sbTarget, sbClass) : "";
   const openSupabase = () => { setSbMsg(null); setSbProg(null); setSbTarget(null); setSbClass(null); setSbStep("choose"); setSbGroups(null); setSbOpen(true); };
   async function goConfirm() {
@@ -239,7 +239,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
         setSbMsg({ ok: true, text: `Connection theek hai: table "${r.table}", images bucket "${r.bucket}".` });
       } else {
         if (sbProblems.length) throw new Error(sbProblems[0]);
-        await applyConfirmed(sbGroups, sbTarget); // the subject / chapter / year you confirmed
+        await applyConfirmed(sbGroups, sbTarget); // the subject / chapter you confirmed
         const r = await sendToSupabase({ password: sbPw, target: sbTarget, cls: sbClass, onProgress: p => { sent = p.done; setSbProg(p); } });
         setSbMsg({ ok: true, text: r.total ? `${r.sent} questions ${CLASSES[sbClass]} ${TARGETS[sbTarget]} (${sbTable}) mein save ho gaye.` : "Sab pehle se bheje hue hain — kuch naya ya badla nahi." });
         await refresh();
@@ -368,7 +368,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
         <p className="sb-question">Ye questions kahan save karne hain: Questions ya PYQ?</p>
         <div className="sb-targets">
           <button className={`soft-btn ${sbTarget === "questions" ? "picked" : ""}`} onClick={() => setSbTarget("questions")}><b>Questions</b><small>chapter-wise practice</small></button>
-          <button className={`soft-btn ${sbTarget === "pyq" ? "picked" : ""}`} onClick={() => setSbTarget("pyq")}><b>PYQ</b><small>saal (year) zaroori</small></button>
+          <button className={`soft-btn ${sbTarget === "pyq" ? "picked" : ""}`} onClick={() => setSbTarget("pyq")}><b>PYQ</b><small>year PDF se, na ho to khali</small></button>
         </div>
         {sbTable && <p className="pdf-note">Ye questions table <b>{sbTable}</b> mein jayenge.</p>}
         <div className="dt-actions"><button className="primary-btn" disabled={!sbTable} onClick={goConfirm}>Aage</button></div>
@@ -379,7 +379,6 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
           <div className="sb-group-head"><b>{g.file || "PDF"}</b><span>{g.ids.length} questions</span></div>
           <div className="sb-grid">
             <label>Subject<input value={g.subject} disabled={sbBusy} onChange={e => patchGroup(i, { subject: e.target.value })} /></label>
-            {sbTarget === "pyq" && g.noYearIds.length > 0 && <label>Year ({g.noYearIds.length} questions mein year nahi mila — khali chhodo to "Maybe" save hoga)<input inputMode="numeric" placeholder="Maybe" value={g.year} disabled={sbBusy} onChange={e => patchGroup(i, { year: e.target.value })} /></label>}
             <label>Chapter (English)<input value={g.chapter_name_en} disabled={sbBusy} onChange={e => patchGroup(i, { chapter_name_en: e.target.value })} /></label>
             <label>Chapter (Hindi)<input value={g.chapter_name_hi} disabled={sbBusy} onChange={e => patchGroup(i, { chapter_name_hi: e.target.value })} /></label>
           </div>

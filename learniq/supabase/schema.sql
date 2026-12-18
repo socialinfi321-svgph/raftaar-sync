@@ -33,7 +33,7 @@ alter table public.class_12_questions add column if not exists diagram_svg text;
 alter table public.class_12_questions add column if not exists diagram_spec jsonb;       -- approved clean graph (JSON)
 create unique index if not exists questions_source_key_key on public.class_12_questions (source_key);
 
--- PYQ: the app fills exam_year (the year, or 'Maybe' when the PDF has none — see step 3b), question_type = 'objective', solution → answer_text_en / answer_text_hi; marks keeps its default (1)
+-- PYQ: the app fills exam_year (the year printed with the question, or empty when there is none — see step 3b), question_type = 'objective', solution → answer_text_en / answer_text_hi; marks keeps its default (1)
 alter table public.class_12_pyq_questions add column if not exists source_key uuid;
 alter table public.class_12_pyq_questions add column if not exists chapter_name_en text;     -- chapter you confirm before saving
 alter table public.class_12_pyq_questions add column if not exists chapter_name_hi text;
@@ -50,9 +50,9 @@ create unique index if not exists pyq_questions_source_key_key on public.class_1
 create table if not exists public.class_10_questions (like public.class_12_questions including all);
 create table if not exists public.class_10_pyq_questions (like public.class_12_pyq_questions including all);
 
--- 3b) PYQ exam_year: number → text, so a question without a year can be saved as 'Maybe'.
+-- 3b) PYQ exam_year: number → text, so a question without a year can be saved with it left empty.
 --     Old rows keep their year (2019 → '2019'). Indexes on exam_year are rebuilt automatically.
---     Your student app must now treat exam_year as text (sort/filter it as text, or skip 'Maybe').
+--     Your student app must now treat exam_year as text (sort/filter it as text; empty = no year).
 do $$
 declare t text;
 begin
