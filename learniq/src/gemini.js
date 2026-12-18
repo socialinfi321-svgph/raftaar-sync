@@ -23,6 +23,8 @@ export function configureLimiter({ rpm, maxInFlight } = {}) {
 export const limits = () => ({ rpm: L.rpm, maxInFlight: L.maxInFlight });
 export function resetLimiter() { L.stopped = null; L.pausedUntil.clear(); L.stats = { calls: 0, rateLimited: 0, retries: 0 }; }
 export function stopAll(err) { L.stopped ||= err; }
+// A new admin action (Review fix, clean diagram) after an earlier failure: forget that failure. Not during a run.
+export function clearStop() { L.stopped = null; }
 export const limiterStats = () => ({ ...L.stats });
 
 async function acquire(model) {

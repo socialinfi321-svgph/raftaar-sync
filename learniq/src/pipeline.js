@@ -21,7 +21,7 @@
  * resumes where it stopped (runPipeline({ runId })).
  */
 import { db, emptyQuestion } from "./db.js";
-import { callGemini, runPool, resetLimiter, stopAll, limiterStats, limits, FatalError } from "./gemini.js";
+import { callGemini, runPool, resetLimiter, stopAll, clearStop, limiterStats, limits, FatalError } from "./gemini.js";
 import { openPdf } from "./pdf.js";
 import { fixMath, mathProblem, withoutMath } from "./math.js";
 
@@ -581,7 +581,7 @@ export async function approvePending({ item, answer, edits = {} }) {
 }
 
 /* ================= ADMIN: "Gemini se theek karo" for a held question ================= */
-// Gemini reads that question again from its PDF page (and the next page, in case it continues there), copying
+// Gemini reads that question again from its PDF page (the next page too only when the question continues there), copying
 // English and Hindi exactly as printed, then writes the explanation for the PDF answer. The answer is never
 // changed: it stays the PDF's (only when the PDF answer was not found before, the re-read printed answer is used).
 // Fields the re-read returns empty keep their old text; a figure is cropped only if there was none.
@@ -598,11 +598,18 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
   if (im?.file_blob && d.page) {
     const blob = im.file_blob instanceof Blob ? im.file_blob : new Blob([im.file_blob]);
     const pdf = await openPdf(new Uint8Array(await blob.arrayBuffer()));
-    const p = q.page, span = p + 1 < pdf.pageCount ? 2 : 1;
-    const out = await callGemini({ key, model, schema: PAGE_SCHEMA, thinking: "low", parts: [
-      { text: `PAGES ${p + 1}–${p + span} of ${pdf.pageCount}:` }, pdfPart(await pdf.chunk(p, p + span)),
-      { text: `TASK: Read question ${d.question_number || ""}${d.chapter_name_en ? ` (chapter "${d.chapter_name_en}")` : ""} again, very carefully. It starts on the first page given and may continue on the next page. Return ONLY that one question, complete: its text and all four options in English and in Hindi exactly as printed, printed answer, exam year and figure. Ignore every other question.\n${PAGE_RULES}` }] });
-    const r = (out.questions || []).find(x => qNum(x) === qNum(d)) || (out.questions?.length === 1 ? out.questions[0] : null);
+    const p = q.page;
+    // one page keeps the upload small (a page of a digital PDF can be 1–2 MB); two pages only when needed
+    const reread = async span => {
+      const out = await callGemini({ key, model, schema: PAGE_SCHEMA, thinking: "low", parts: [
+        { text: span === 2 ? `PAGES ${p + 1}–${p + 2} of ${pdf.pageCount}:` : `PAGE ${p + 1} of ${pdf.pageCount}:` }, pdfPart(await pdf.chunk(p, p + span)),
+        { text: `TASK: Read question ${d.question_number || ""}${d.chapter_name_en ? ` (chapter "${d.chapter_name_en}")` : ""} again, very carefully. It starts on the first page given${span === 2 ? " and continues on the second page" : ""}. Return ONLY that one question, complete: its text and all four options in English and in Hindi exactly as printed, printed answer, exam year and figure. Ignore every other question.\n${PAGE_RULES}` }] });
+      return (out.questions || []).find(x => qNum(x) === qNum(d)) || (out.questions?.length === 1 ? out.questions[0] : null);
+    };
+    const canTwo = p + 1 < pdf.pageCount;
+    let span = canTwo && (item.reasons || []).some(x => /agle page/i.test(x)) ? 2 : 1;
+    let r = await reread(span);
+    if (canTwo && span === 1 && (!r || r.continues_on_next_page)) { span = 2; r = (await reread(2)) || r; }
     if (r) {
       const n = normalize(r, p, span);
       SRC_FIELDS.forEach(f => { if (n[f]) q[f] = n[f]; });

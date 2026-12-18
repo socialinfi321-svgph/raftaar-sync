@@ -61,7 +61,8 @@ export function apiProxy(env) {
       res.setHeader("Content-Type", up.headers.get("content-type") || "application/json");
       res.end(Buffer.from(await up.arrayBuffer()));
     } catch (e) {
-      send(res, 502, `Proxy error: ${e.message}`);
+      const why = e.cause?.code || e.cause?.message || "";
+      send(res, 502, `Proxy error: ${e.message}${why ? ` (${why})` : ""} — request Gemini/server tak nahi pahunchi (internet slow ya toot gaya). Dobara try karo.`);
     }
   }
 

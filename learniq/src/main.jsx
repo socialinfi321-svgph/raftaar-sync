@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles } from "lucide-react";
 import { db, COLUMNS, sortQuestions } from "./db.js";
-import { sleep, configureLimiter, runPool } from "./gemini.js";
+import { sleep, configureLimiter, runPool, clearStop } from "./gemini.js";
 import { openPdf } from "./pdf.js";
 import { runPipeline, approvePending, fixPending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
 import { sendToSupabase, checkSupabase, groupsToConfirm, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
@@ -143,6 +143,7 @@ function App() {
     finally { setFixing(f => { const n = new Set(f); n.delete(id); return n; }); }
   }
   async function fixReview(item) {
+    if (!busy) clearStop(); // an earlier failure must not block a new try
     configureLimiter({ rpm, maxInFlight: parallel });
     try {
       const r = await fixOne(item.id);
@@ -153,11 +154,12 @@ function App() {
   async function fixAllReview() {
     const ids = pending.map(p => p.id);
     if (!ids.length || !confirm(`${ids.length} questions Gemini se dobara padhwa kar theek karein?\nHar question = 2 Gemini calls. Answer PDF wala hi rahega.`)) return;
+    if (!busy) clearStop();
     configureLimiter({ rpm, maxInFlight: parallel });
     let done = 0, failed = 0;
     setReviewBusy(`Theek ho rahe hain 0/${ids.length}`);
     try {
-      await runPool(ids, Math.max(1, parallel), async id => {
+      await runPool(ids, 2, async id => { // 2 at a time: each sends a PDF page (1–2 MB), a slow upload must not break
         try { await fixOne(id); } catch (e) { if (e.fatal) throw e; failed++; }
         done++; setReviewBusy(`Theek ho rahe hain ${done}/${ids.length}`);
       });
@@ -499,6 +501,7 @@ function DiagramTools({ row, onPatch, geminiKey, model, flash }) {
   async function makeClean() {
     setBusy(true);
     try {
+      clearStop();
       const r = await makeCleanDiagram({ image: row.diagram, key: geminiKey, model });
       if (r.kind === "none") flash(`Clean version nahi bana: ${r.note}`); else setCand(r);
     } catch (e) { flash(`Clean version fail: ${e.message.slice(0, 140)}`); }
