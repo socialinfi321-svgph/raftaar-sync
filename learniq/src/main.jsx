@@ -5,7 +5,7 @@ import { db, COLUMNS, sortQuestions } from "./db.js";
 import { sleep, configureLimiter, runPool, clearStop } from "./gemini.js";
 import { openPdf } from "./pdf.js";
 import { runPipeline, approvePending, fixPending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
-import { sendToSupabase, checkSupabase, groupsToConfirm, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
+import { sendToSupabase, checkSupabase, groupsToConfirm, sentGroups, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
 import { makeCleanDiagram, svgUrl, shownDiagram } from "./diagram.js";
 import { splitMath, renderTex, mathHtml } from "./math.js";
 import "katex/dist/katex.min.css";
@@ -277,7 +277,21 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
   const openSupabase = () => { setSbMsg(null); setSbProg(null); setSbTarget(null); setSbClass(null); setSbStep("choose"); setSbGroups(null); setSbOpen(true); };
   async function goConfirm() {
     setSbStep("confirm"); setSbGroups(null); setSbMsg(null); setSbProg(null);
-    try { setSbGroups(await groupsToConfirm(sbTarget, sbClass)); } catch (e) { setSbMsg({ ok: false, text: e.message }); }
+    try { await loadGroups(new Set()); } catch (e) { setSbMsg({ ok: false, text: e.message }); }
+  }
+  // "Add again": questions already sent to this table (e.g. deleted in Supabase since) that should go once more
+  const [sbAgain, setSbAgain] = useState(() => new Set()); // local question ids
+  const [sbSent, setSbSent] = useState([]);                // already sent, per PDF + chapter
+  async function loadGroups(again) {
+    const [groups, sent] = [await groupsToConfirm(sbTarget, sbClass, again), await sentGroups(sbTarget, sbClass)];
+    setSbAgain(again); setSbSent(sent);
+    // keep the subject / chapter already typed in this dialog
+    setSbGroups(old => groups.map(g => { const o = old?.find(x => x.key === g.key); return o ? { ...g, subject: o.subject, chapter_name_en: o.chapter_name_en, chapter_name_hi: o.chapter_name_hi } : g; }));
+  }
+  async function toggleAgain(ids, on) {
+    const next = new Set(sbAgain); ids.forEach(id => (on ? next.add(id) : next.delete(id)));
+    setSbMsg(null); setSbProg(null);
+    try { await loadGroups(next); } catch (e) { setSbMsg({ ok: false, text: e.message }); }
   }
   const patchGroup = (i, patch) => setSbGroups(gs => gs.map((g, j) => (j === i ? { ...g, ...patch } : g)));
   const sbCount = (sbGroups || []).reduce((n, g) => n + g.ids.length, 0);
@@ -294,10 +308,10 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       } else {
         if (sbProblems.length) throw new Error(sbProblems[0]);
         await applyConfirmed(sbGroups, sbTarget); // the subject / chapter you confirmed
-        const r = await sendToSupabase({ password: sbPw, target: sbTarget, cls: sbClass, onProgress: p => { sent = p.done; setSbProg(p); } });
-        setSbMsg({ ok: true, text: r.total ? `${r.sent} questions ${CLASSES[sbClass]} ${TARGETS[sbTarget]} (${sbTable}) mein save ho gaye.` : "Sab pehle se bheje hue hain — kuch naya ya badla nahi." });
+        const r = await sendToSupabase({ password: sbPw, target: sbTarget, cls: sbClass, again: sbAgain, onProgress: p => { sent = p.done; setSbProg(p); } });
+        setSbMsg({ ok: true, text: r.total ? `${r.sent} questions ${CLASSES[sbClass]} ${TARGETS[sbTarget]} (${sbTable}) mein save ho gaye.` : "Sab pehle se bheje hue hain. Dobara bhejna ho to \"Add again\" dabao." });
         await refresh();
-        setSbGroups(await groupsToConfirm(sbTarget, sbClass));
+        setSbGroups(null); await loadGroups(new Set());
       }
     } catch (e) {
       setSbMsg({ ok: false, text: e.message.slice(0, 400) + (sent ? ` · ${sent} bhej diye the, wo save hain; dobara dabao to baaki jayenge.` : "") });
@@ -432,7 +446,7 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
         <div className="dt-actions"><button className="primary-btn" disabled={!sbTable} onClick={goConfirm}>Aage</button></div>
       </> : <>
         <p className="pdf-note">Table: <b>{CLASSES[sbClass]} {TARGETS[sbTarget]}</b> ({sbTable}) · <button className="link-btn" disabled={sbBusy} onClick={() => { setSbStep("choose"); setSbGroups(null); setSbMsg(null); }}>badlo</button><br />
-          {sbGroups ? <><b>{sbCount}</b> naye ya badle hue questions jayenge. Neeche PDF se pehchana gaya subject aur chapter likha hai — check karo, zarurat ho to badlo.</> : "Questions gin rahe hain…"} Review wale questions approve hone ke baad hi jayenge.</p>
+          {sbGroups ? <><b>{sbCount}</b> questions jayenge (jo is table mein abhi tak nahi bheje, ya "Add again" wale). Neeche PDF se pehchana gaya subject aur chapter likha hai — check karo, zarurat ho to badlo.</> : "Questions gin rahe hain…"} Review wale questions approve hone ke baad hi jayenge.</p>
         {sbGroups?.map((g, i) => <div className="sb-group" key={g.key}>
           <div className="sb-group-head"><b>{g.file || "PDF"}</b><span>{g.ids.length} questions</span></div>
           <div className="sb-grid">
@@ -441,6 +455,14 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
             <label>Chapter (Hindi)<input value={g.chapter_name_hi} disabled={sbBusy} onChange={e => patchGroup(i, { chapter_name_hi: e.target.value })} /></label>
           </div>
         </div>)}
+        {sbSent.length > 0 && <div className="sb-sent">
+          <p className="sb-question">Pehle bheje hue</p>
+          <p className="pdf-note">Ye apne aap dobara nahi jate. Supabase se delete kar diya tha, ya yahan edit kiya hai (✎)? "Add again" dabao, phir neeche save karo. Jo question Supabase mein abhi bhi hai uski copy nahi banegi, wahi row yahan wale data se badal jayegi.</p>
+          {sbSent.map(g => { const ids = g.items.map(x => x.id), picked = ids.filter(id => sbAgain.has(id)).length; return <div className="sb-group" key={g.key}>
+            <div className="sb-group-head"><b>{g.file || "PDF"} · {g.chapter}</b><button className={`soft-btn ${picked === ids.length ? "picked" : ""}`} disabled={sbBusy} onClick={() => toggleAgain(ids, picked !== ids.length)}><CloudUpload size={14} /> {picked === ids.length ? "Rehne do" : `Add again (${ids.length})`}</button></div>
+            <details><summary>Sirf kuch questions chuno{picked ? ` · ${picked} chune` : ""}</summary><div className="sb-chips">{g.items.map(x => <button key={x.id} aria-pressed={sbAgain.has(x.id)} className={sbAgain.has(x.id) ? "on" : ""} disabled={sbBusy} onClick={() => toggleAgain([x.id], !sbAgain.has(x.id))}>Q{x.n}{x.changed ? " ✎" : ""}</button>)}</div></details>
+          </div>; })}
+        </div>}
         {sbProblems.map(p => <p className="bad-note" key={p}>{p}</p>)}
         <label>Admin password (Vercel ka ADMIN_PASSWORD)<input type="password" autoComplete="current-password" value={sbPw} onChange={e => setSbPw(e.target.value)} disabled={sbBusy} /></label>
         {sbProg && <div className="progress-wrap"><div className="progress-label"><span>Bhej rahe hain…</span><span>{sbProg.done}/{sbProg.total}</span></div><div className="progress-track"><div style={{ width: `${sbProg.total ? (sbProg.done / sbProg.total) * 100 : 0}%` }} /></div></div>}

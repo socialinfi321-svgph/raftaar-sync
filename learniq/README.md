@@ -74,8 +74,8 @@ saved until you press **"Haan, sahi hai — … save karo"**. What was sent is t
 
 - The Supabase URL and service key stay in Vercel (`SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, already set for this repo).
   The app only knows your site address, and you type the Vercel `ADMIN_PASSWORD`.
-- Only new or changed questions are sent. Every question has a fixed `source_key`, so sending again **updates** the
-  same row and never makes a copy. Questions still in Review are not sent.
+- Only questions never sent to the chosen table are sent. One already sent goes again only through **Add again**,
+  even if it was edited here since. Every question has a fixed `source_key`, so sending again **updates** the same row and never makes a copy. Questions still in Review are not sent.
 - **Diagrams are image files** in the Storage bucket `question-diagrams`. The row keeps only their URL
   (`diagram_url`, `option_diagram_url`). There is no base64 in the table. An approved clean version is stored as
   `diagram_svg` (SVG text) and `diagram_spec` (JSON). A re-cropped figure gets a new file name, so no old cached image is shown.
@@ -89,6 +89,10 @@ saved until you press **"Haan, sahi hai — … save karo"**. What was sent is t
 2. Push this repo, so Vercel deploys `api/learniq.js`. The env vars it needs are already there.
 3. In `learniq/.env`, set `LEARNIQ_SERVER_URL=https://<your-site>.vercel.app`, then restart `npm run dev`.
 4. Press **Connection check** in the dialog. It shows a clear error if a column or the bucket is missing.
+
+**Add again:** the app cannot see that a row was deleted in Supabase. In the confirm step, "Pehle bheje hue" lists what
+was already sent to the chosen table; **Add again** (a whole chapter, or single question numbers) sends it once more.
+A row that still exists is overwritten with the local data, never duplicated.
 
 ## Run locally
 1. Install Node.js 20+.

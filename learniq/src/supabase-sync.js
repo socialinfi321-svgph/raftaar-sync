@@ -10,8 +10,9 @@
  *   (exam_year only as printed with the question in the PDF; none → left empty, never guessed)
  * and confirms subject / chapter per group (one group = one PDF + chapter), pre-filled from the PDF.
  *
- * Only questions that are new or changed since the last send TO THAT TABLE go out (a hash per table is kept
- * on the local row). Every question has a fixed source_key, so sending again updates the same Supabase row.
+ * Only questions never sent TO THAT TABLE go out (a hash per table is kept on the local row). One already sent goes
+ * again only when the admin picks it under "Add again" (again = Set of ids), even if it was edited here since. Every question has a fixed source_key, so sending again updates the same Supabase row.
+ * Rows deleted in Supabase itself are not noticed here: "Add again" is the way to send those too.
  * Questions still in Review are never sent. Deleting a question here does NOT delete it in Supabase.
  */
 import { db, sortQuestions } from "./db.js";
@@ -65,8 +66,8 @@ async function call(body) {
 
 export const checkSupabase = (password, target, cls) => call({ action: "check", password, target, class_level: cls });
 
-// Rows that are new or changed since the last send to this table (table = tableOf(target, cls)).
-export async function unsentQuestions(table) {
+// Every local row with what would be sent. sent = this table already got it; changed = edited here since then.
+async function rowsFor(table) {
   const [rows, imports] = await Promise.all([db.questions.toArray(), db.imports.toArray()]);
   const files = new Map(imports.map(im => [im.id, im.file_name]));
   const out = [];
@@ -75,17 +76,31 @@ export async function unsentQuestions(table) {
     const remote = toRemote(q, files.get(q.import_id));
     const json = JSON.stringify(remote);
     const hash = await hashOf(json);
-    if (hash !== sentHash(q, table)) out.push({ id: q.id, q, remote, json, hash, file: files.get(q.import_id) || "" });
+    out.push({ id: q.id, q, remote, json, hash, file: files.get(q.import_id) || "", sent: !!sentHash(q, table), changed: hash !== sentHash(q, table) });
   }
   return out;
+}
+// Rows never sent to this table (table = tableOf(target, cls)), plus those in `again`.
+export const unsentQuestions = async (table, again = new Set()) => (await rowsFor(table)).filter(it => !it.sent || again.has(it.id));
+
+const groupKey = it => [it.q.import_id ?? "", it.q.subject, it.q.chapter_name_en, it.q.chapter_name_hi].join("\u0001");
+// Already sent to this table, per PDF + chapter, for "Add again".
+export async function sentGroups(target, cls) {
+  const groups = new Map();
+  for (const it of (await rowsFor(tableOf(target, cls))).filter(x => x.sent)) {
+    const k = groupKey(it);
+    if (!groups.has(k)) groups.set(k, { key: k, file: it.file, chapter: it.q.chapter_name_en || "", items: [] });
+    groups.get(k).items.push({ id: it.id, n: it.q.question_number || String(it.id), changed: it.changed });
+  }
+  return [...groups.values()];
 }
 
 // Groups to confirm before sending: one per PDF + subject + chapter, pre-filled with what was read from the PDF.
 // noYearIds = questions with no year printed with them (their exam_year stays empty).
-export async function groupsToConfirm(target, cls) {
+export async function groupsToConfirm(target, cls, again) {
   const groups = new Map();
-  for (const it of await unsentQuestions(tableOf(target, cls))) {
-    const k = [it.q.import_id ?? "", it.q.subject, it.q.chapter_name_en, it.q.chapter_name_hi].join("\u0001");
+  for (const it of await unsentQuestions(tableOf(target, cls), again)) {
+    const k = groupKey(it);
     if (!groups.has(k)) groups.set(k, { key: k, ids: [], noYearIds: [], file: it.file, subject: it.q.subject || "",
       chapter_name_en: it.q.chapter_name_en || "", chapter_name_hi: it.q.chapter_name_hi || "", noAnswer: 0 });
     const g = groups.get(k);
@@ -119,11 +134,11 @@ export async function applyConfirmed(groups, target) {
 }
 
 // onProgress({ done, total }) after each batch. Stops at the first failed batch; what was sent stays sent.
-export async function sendToSupabase({ password, target, cls, onProgress = () => {} }) {
+export async function sendToSupabase({ password, target, cls, again, onProgress = () => {} }) {
   if (!TARGETS[target]) throw new Error("Pehle chuno: Questions ya PYQ");
   if (!CLASSES[cls]) throw new Error("Pehle chuno: 10th ya 12th");
   const table = tableOf(target, cls);
-  const todo = await unsentQuestions(table);
+  const todo = await unsentQuestions(table, again);
   const total = todo.length;
   if (!total) return { sent: 0, total: 0 };
 
