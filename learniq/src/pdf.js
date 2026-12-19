@@ -5,6 +5,7 @@ import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
 const RENDER_SCALE = 3;  // high resolution for sharp figure crops (A4 ≈ 1790 × 2530 px)
+const MAX_FIGURE = 1200; // longest side of a saved figure, px (larger crops are scaled down, smaller ones are kept)
 const MAX_RENDERED = 3;  // rendered pages kept in memory (each is ~18 MB of pixels)
 
 export async function bytesToBase64(bytes) {
@@ -16,7 +17,7 @@ export async function bytesToBase64(bytes) {
 /**
  * Opens a PDF once and gives:
  *  - chunk(s, e): pages s..e-1 as a small base64 PDF (for Gemini)
- *  - crop(pageIndex, box, { pad }): a figure cut out of that page as a JPEG data URL
+ *  - crop(pageIndex, box, { pad }): a figure cut out of that page as a small WebP data URL
  *    box = [ymin, xmin, ymax, xmax] on a 0–1000 scale (Gemini's box format)
  *  - pageImage(pageIndex): the whole page as a JPEG data URL (for the manual re-crop tool)
  */
@@ -62,11 +63,14 @@ export async function openPdf(bytes) {
     const sw = ((x1 - x0) / 1000) * page.width, sh = ((y1 - y0) / 1000) * page.height;
     if (sw < 20 || sh < 20) return "";
     const out = document.createElement("canvas");
-    out.width = Math.round(sw); out.height = Math.round(sh);
+    const k = Math.min(1, MAX_FIGURE / Math.max(sw, sh));
+    out.width = Math.round(sw * k); out.height = Math.round(sh * k);
     const ctx = out.getContext("2d");
     ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, out.width, out.height);
+    ctx.imageSmoothingQuality = "high";
     ctx.drawImage(page, sx, sy, sw, sh, 0, 0, out.width, out.height);
-    return out.toDataURL("image/jpeg", 0.92);
+    const webp = out.toDataURL("image/webp", 0.85);
+    return webp.startsWith("data:image/webp") ? webp : out.toDataURL("image/jpeg", 0.9); // browser without WebP encoding
   }
 
   async function pageImage(pageIndex) {
