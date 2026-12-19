@@ -101,6 +101,18 @@ A row that still exists is overwritten with the local data, never duplicated.
 
 The browser never sees the Gemini key. It calls `/api/...` on the Vite server (`server/api-proxy.js`), which adds the key from `.env`.
 
+## Online (Vercel project `learniq`)
+
+The same repo feeds two Vercel projects: `raftaar-sync` (root folder) and `learniq` (this folder).
+
+1. Vercel → learniq → Settings → Build and Deployment → **Root Directory** = `learniq`. `vercel.json` here sets the rest.
+2. Settings → Environment Variables: `LEARNIQ_PASSWORD` (login page, 12+ characters) and `GEMINI_API_KEY`. Then redeploy.
+   No Supabase keys here: saving goes on to `https://raftaar-sync.vercel.app/api/learniq` (change with `LEARNIQ_SERVER_URL`).
+
+- `api/` holds the server functions. Each one except login/status needs the session cookie (HttpOnly, 7 days).
+- Questions live in the browser (IndexedDB) **per site**: those on `localhost:5173` are not visible online, nor on another device.
+- Vercel refuses requests over 4.5 MB, so a heavier PDF page is sent to Gemini as a picture instead of PDF.
+
 ## Print / Download PDF
 The print page uses zero page margin, so Chrome prints no "localhost:5173" or date. If you still see them, turn off
 **More settings → Headers and footers** in the print dialog once. Chrome remembers that setting.

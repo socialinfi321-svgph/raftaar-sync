@@ -7,6 +7,11 @@
  * stop the whole run with a FatalError (the run is saved and can be resumed).
  */
 const GEMINI = "/api/gemini/v1beta";
+// Online (Vercel, behind the login) the server function takes the model as ?model=… ; set once from /api/status.
+let online = false;
+export const setOnline = v => { online = !!v; };
+export const isOnline = () => online;
+const geminiUrl = model => (online ? `/api/gemini?model=${encodeURIComponent(model)}` : `${GEMINI}/models/${encodeURIComponent(model)}:generateContent`);
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -65,7 +70,7 @@ async function post(model, body, key) {
     await acquire(model);
     let res, raw;
     try {
-      res = await fetch(`${GEMINI}/models/${encodeURIComponent(model)}:generateContent`, {
+      res = await fetch(geminiUrl(model), {
         method: "POST", headers: { "Content-Type": "application/json", ...(key ? { "x-user-key": key } : {}) }, body
       });
       raw = await res.text();
@@ -91,6 +96,8 @@ async function post(model, body, key) {
       dead(`Gemini tak pahunch nahi pa rahe: ${msg.slice(0, 160)}. Connection theek karke Resume karo.`, "network");
     }
     if ([500, 502, 503, 504].includes(res.status) && ++srv <= 5) { L.stats.retries++; await sleep(4000 * srv); continue; }
+    if (res.status === 401 && /login/i.test(msg)) dead(msg, "auth");
+    if (res.status === 413) { const err = new Error("Ye request Vercel ki 4.5 MB limit se badi hai. Is PDF ko computer wale app (localhost) se chalao, ya chhota karo."); err.status = 413; throw err; }
     if (res.status === 401 || /api key not valid|invalid api key|unauthorized/i.test(msg)) dead(`Gemini API key galat ya missing: ${msg.slice(0, 160)}`, "auth");
     const err = new Error(`Gemini error (${res.status}): ${msg}`); err.status = res.status; err.body = msg; throw err;
   }

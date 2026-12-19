@@ -21,7 +21,7 @@
  * resumes where it stopped (runPipeline({ runId })).
  */
 import { db, emptyQuestion } from "./db.js";
-import { callGemini, runPool, resetLimiter, stopAll, clearStop, limiterStats, limits, FatalError } from "./gemini.js";
+import { callGemini, runPool, resetLimiter, stopAll, clearStop, limiterStats, limits, isOnline, FatalError } from "./gemini.js";
 import { openPdf } from "./pdf.js";
 import { fixMath, mathProblem, withoutMath } from "./math.js";
 
@@ -109,6 +109,14 @@ const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const short = err => String(err?.message || err).slice(0, 140);
 const chunksOf = (list, n) => { const out = []; for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n)); return out; };
 const pdfPart = data => ({ inline_data: { mime_type: "application/pdf", data } });
+// pages s..e-1 for Gemini. Online, Vercel refuses requests over 4.5 MB: heavier pages go as pictures instead of PDF.
+const MAX_ONLINE_PDF = 3_900_000;
+const pageParts = async (pdf, s, e) => {
+  const data = await pdf.chunk(s, e);
+  if (!isOnline() || data.length <= MAX_ONLINE_PDF) return [pdfPart(data)];
+  const out = []; for (let p = s; p < e; p++) out.push(imgPart(await pdf.pageImage(p)));
+  return out;
+};
 const imgPart = url => ({ inline_data: { mime_type: url.slice(5, url.indexOf(";")) || "image/jpeg", data: url.split(",")[1] } });
 const filled = q => SRC_FIELDS.filter(f => q[f]).length;
 const validBox = b => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite);
@@ -349,7 +357,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
 
   /* ---- a question cut off at the bottom: read again from just those two pages ---- */
   const joinAcrossPages = async (q, p) => {
-    const parts = [{ text: `PAGES ${p + 1}–${p + 2} of ${pageCount}:` }, pdfPart(await pdf.chunk(p, p + 2)),
+    const parts = [{ text: `PAGES ${p + 1}–${p + 2} of ${pageCount}:` }, ...(await pageParts(pdf, p, p + 2)),
       { text: `TASK: Question ${q.question_number} starts on the first page and continues on the second page. Return ONLY that question, complete (text, all four options, printed answer, figure). Ignore every other question.\n${hint}\n${PAGE_RULES}` }];
     try {
       const out = await ask(parts, PAGE_SCHEMA);
@@ -375,7 +383,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
       let out = null, lastErr = null;
       for (let t = 1; t <= PAGE_TRIES && !out; t++) {
         try {
-          out = await ask([{ text: `PAGE ${p + 1} of ${pageCount}:` }, pdfPart(await pdf.chunk(p, p + 1)),
+          out = await ask([{ text: `PAGE ${p + 1} of ${pageCount}:` }, ...(await pageParts(pdf, p, p + 1)),
             { text: `TASK: Return every MCQ that STARTS on this page, in reading order.\n${hint}\n${PAGE_RULES}` }], PAGE_SCHEMA);
         } catch (err) { if (err.fatal) throw err; lastErr = err; log(`Page ${p + 1}: try ${t}/${PAGE_TRIES} fail (${short(err)})`); }
       }
@@ -463,7 +471,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
       await runPool([...jobs.entries()], limits().maxInFlight, async ([p, want]) => {
         const text = [...new Set(want.map(w => w.chapter))].map(c => `chapter "${c.name_en}": ${want.filter(w => w.chapter === c).map(w => w.n).join(", ")}`).join("; ");
         try {
-          const out = await ask([{ text: `PAGE ${p + 1} of ${pageCount}:` }, pdfPart(await pdf.chunk(p, p + 1)),
+          const out = await ask([{ text: `PAGE ${p + 1} of ${pageCount}:` }, ...(await pageParts(pdf, p, p + 1)),
             { text: `TASK: These questions are missing — ${text}. Return ONLY those of them that START on this page (look in both columns and at the bottom). Return an empty list if none is here.\n${hint}\n${PAGE_RULES}` }], PAGE_SCHEMA);
           for (const r of out.questions || []) {
             const w = want.find(x => x.n === qNum(r)); if (!w) continue;
@@ -610,7 +618,7 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instructi
     // one page keeps the upload small (a page of a digital PDF can be 1–2 MB); two pages only when needed
     const reread = async span => {
       const out = await callGemini({ key, model, schema: PAGE_SCHEMA, thinking: "low", parts: [
-        { text: span === 2 ? `PAGES ${p + 1}–${p + 2} of ${pdf.pageCount}:` : `PAGE ${p + 1} of ${pdf.pageCount}:` }, pdfPart(await pdf.chunk(p, p + span)),
+        { text: span === 2 ? `PAGES ${p + 1}–${p + 2} of ${pdf.pageCount}:` : `PAGE ${p + 1} of ${pdf.pageCount}:` }, ...(await pageParts(pdf, p, p + span)),
         { text: `TASK: Read question ${d.question_number || ""}${d.chapter_name_en ? ` (chapter "${d.chapter_name_en}")` : ""} again, very carefully. It starts on the first page given${span === 2 ? " and continues on the second page" : ""}. Return ONLY that one question, complete: its text and all four options in English and in Hindi exactly as printed, printed answer, exam year and figure. Ignore every other question.\n${PAGE_RULES}${askText}` }] });
       return (out.questions || []).find(x => qNum(x) === qNum(d)) || (out.questions?.length === 1 ? out.questions[0] : null);
     };

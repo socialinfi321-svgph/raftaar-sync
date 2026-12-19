@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles } from "lucide-react";
 import { db, COLUMNS, sortQuestions } from "./db.js";
-import { sleep, configureLimiter, runPool, clearStop } from "./gemini.js";
+import { sleep, configureLimiter, runPool, clearStop, setOnline } from "./gemini.js";
 import { openPdf } from "./pdf.js";
 import { runPipeline, approvePending, fixPending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
 import { sendToSupabase, checkSupabase, groupsToConfirm, sentGroups, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
@@ -103,7 +103,7 @@ function App() {
   async function runExtraction(resumeId) {
     if (!resumeId && !file) return flash("Pehle PDF select karo.");
     if (server?.offline) return flash("API server nahi mila. App ko `npm run dev` se chalao.");
-    if (!server?.gemini && !apiKey.trim()) return flash("Gemini key nahi hai: .env mein GEMINI_API_KEY daalo (behtar), ya yahan paste karo.");
+    if (!server?.gemini && (server?.online || !apiKey.trim())) return flash(server?.online ? "Vercel mein GEMINI_API_KEY nahi hai: daal kar Redeploy karo." : "Gemini key nahi hai: .env mein GEMINI_API_KEY daalo (behtar), ya yahan paste karo.");
     configureLimiter({ rpm, maxInFlight: parallel });
     setBusy(true); setLogs([]); setReport(null); setProgress({ done: 0, total: 0, label: resumeId ? "Ruka hua run wapas shuru ho raha hai…" : "PDF khul raha hai…" });
     try {
@@ -344,7 +344,7 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       <div className="brand"><div className="brand-mark">L</div><div><b>Learniq</b><small>QUESTION STUDIO</small></div><button className="mobile-close" onClick={() => setMenuOpen(false)}><X size={18} /></button></div>
       <div className="side-label">WORKSPACE</div>
       {nav.map(n => <button key={n.id} className={`nav-item ${page === n.id ? "active" : ""}`} onClick={() => { setPage(n.id); setMenuOpen(false); }}><n.icon size={18} /><span>{n.label}</span>{n.count > 0 && <em className={n.id === "review" ? "warn" : ""}>{n.count}</em>}</button>)}
-      <div className="sidebar-bottom"><div className="local-pill"><span></span> Local database active</div><p>IndexedDB · Data stays in this browser</p></div>
+      <div className="sidebar-bottom"><div className="local-pill"><span></span> Local database active</div><p>IndexedDB · Data stays in this browser</p>{server?.online && <button className="link-btn" onClick={async () => { await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ logout: true }) }); location.reload(); }}>Logout</button>}</div>
     </aside>
     <main className="main">
       <header className="topbar"><button className="hamburger" onClick={() => setMenuOpen(true)}><Menu /></button><div><div className="crumb">LEARNIQ <span>/</span> {nav.find(n => n.id === page)?.label.toUpperCase()}</div><h1>{titles[page]}</h1></div><div className="top-right"><span className="model-chip"><Zap size={14} /> {modelName}</span><div className="avatar">L</div></div></header>
@@ -364,7 +364,8 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
           </div>
           <label className={`dropzone ${file ? "has-file" : ""}`} htmlFor="pdf-file"><input id="pdf-file" type="file" accept="application/pdf,.pdf" onChange={e => setFile(e.target.files?.[0] || null)} /><div className="upload-icon"><UploadCloud size={24} /></div><b>{file ? file.name : "Drop your PDF here, or browse"}</b><span>{file ? `${(file.size / 1024 / 1024).toFixed(2)} MB · Ready to extract` : "PDF files only"}</span><small>PDF</small></label>
           {server?.offline ? <div className="server-note bad"><AlertCircle size={16} /> API server nahi mila. App ko <code>npm run dev</code> se chalao.</div>
-            : server?.gemini ? <div className="server-note ok"><CheckCircle2 size={16} /> Gemini key server par hai (<code>.env</code>) — browser mein koi key nahi jaati.</div>
+            : server?.gemini ? <div className="server-note ok"><CheckCircle2 size={16} /> Gemini key server par hai — browser mein koi key nahi jaati.</div>
+            : server?.online ? <div className="server-note bad"><AlertCircle size={16} /> Vercel (learniq project) mein <code>GEMINI_API_KEY</code> daalo, phir Redeploy karo.</div>
             : <div className="key-row"><div className="key-title"><KeyRound size={17} /><div><b>Gemini API key</b><small>Sirf local testing ke liye. Behtar: <code>.env</code> mein GEMINI_API_KEY.</small></div></div><div className="key-input"><input type={showKey ? "text" : "password"} value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste your Google AI Studio API key" /><button onClick={() => setShowKey(!showKey)}>{showKey ? "Hide" : "Show"}</button></div></div>}
           <div className="run-row"><div className="run-note"><Zap size={16} /><span>Har page ke baad progress save · ruk jaye to Resume</span></div><button className="primary-btn" disabled={busy || !file} onClick={() => runExtraction()}>{busy ? <><span className="spinner" /> Processing…</> : <><Zap size={17} /> Extract questions</>}</button></div>
           {(busy || progress.label) && <div className="progress-wrap"><div className="progress-label"><b>{progress.label}</b><span>{progress.total ? `${progress.done}/${progress.total}` : ""}</span></div><div className="progress-track"><div className={!progress.total && busy ? "indeterminate" : ""} style={{ width: `${progress.total ? progress.done / progress.total * 100 : busy ? 30 : 100}%` }} /></div></div>}
@@ -734,4 +735,33 @@ function TestScreen({ test, setTest }) {
   </div>;
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+/* ============================ LOGIN (online only) ============================ */
+// On this computer (npm run dev) there is no login. Online, /api/status says login: true until the password is given.
+function Login({ setup }) {
+  const [pw, setPw] = useState(""), [busy, setBusy] = useState(false), [msg, setMsg] = useState("");
+  async function go(e) {
+    e.preventDefault(); setBusy(true); setMsg("");
+    try {
+      const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
+      if (r.ok) return location.reload();
+      setMsg((await r.json().catch(() => ({}))).error?.message || `Server error ${r.status}`);
+    } catch { setMsg("Internet / server se connection nahi ho raha."); }
+    setBusy(false);
+  }
+  return <div className="login-page"><form className="login-card" onSubmit={go}>
+    <div className="brand-mark">L</div><h1>Learniq admin</h1>
+    {setup ? <p className="bad-note">{setup}</p> : <>
+      <label>Password<input type="password" autoFocus autoComplete="current-password" value={pw} onChange={e => setPw(e.target.value)} disabled={busy} /></label>
+      {msg && <p className="bad-note">{msg}</p>}
+      <button className="primary-btn" disabled={!pw || busy}>{busy ? <span className="spinner" /> : <KeyRound size={15} />} Login</button>
+    </>}
+  </form></div>;
+}
+function Root() {
+  const [st, setSt] = useState(null);
+  useEffect(() => { fetch("/api/status").then(r => (r.ok ? r.json() : {})).catch(() => ({})).then(s => { setOnline(s.online); setSt(s); }); }, []);
+  if (!st) return null;
+  return st.login ? <Login setup={st.setup} /> : <App />;
+}
+
+createRoot(document.getElementById("root")).render(<Root />);
