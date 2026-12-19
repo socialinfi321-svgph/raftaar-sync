@@ -586,7 +586,12 @@ export async function approvePending({ item, answer, edits = {} }) {
 // changed: it stays the PDF's (only when the PDF answer was not found before, the re-read printed answer is used).
 // Fields the re-read returns empty keep their old text; a figure is cropped only if there was none.
 // Updates the held question in place (it stays in Review) and returns its new reasons.
-export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
+// instruction (optional): what the admin typed under "Prompt dekar theek karo". Gemini then starts from the current
+// question and changes what the admin asked for; a figure is cropped again if the instruction is about the figure.
+// The answer still stays the PDF's.
+const ABOUT_FIGURE = /diagram|daigram|digram|figure|image|photo|crop|circuit|चित्र|आरेख|डायग्राम|फोटो/i;
+export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instruction = "" }) {
+  const ask = clean(instruction).slice(0, 1000);
   const item = await db.pending_questions.get(itemId);
   if (!item) throw new Error("Ye question ab Review mein nahi hai.");
   const d = item.data;
@@ -594,6 +599,9 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
     has_figure: !!d.diagram, options_are_figures: !!d.option_diagram };
   const notes = [];
   let pdfKey = "";
+  const recrop = !!ask && ABOUT_FIGURE.test(ask);
+  const current = JSON.stringify(Object.fromEntries([...SRC_FIELDS, "exam_year"].map(f => [f, d[f] || ""])));
+  const askText = ask ? `\n\nCURRENT QUESTION (JSON, as saved now):\n${current}\n\nADMIN INSTRUCTION (may be in Hindi, English or Hinglish): """${ask}"""\nStart from the CURRENT QUESTION and check it against the page. Do exactly what the admin asks; where it conflicts with the copying rules above, the admin's instruction wins. Return every field the instruction is not about unchanged from the CURRENT QUESTION. printed_answer is always the one printed in the PDF.` : "";
   const im = await db.imports.get(item.import_id);
   if (im?.file_blob && d.page) {
     const blob = im.file_blob instanceof Blob ? im.file_blob : new Blob([im.file_blob]);
@@ -603,7 +611,7 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
     const reread = async span => {
       const out = await callGemini({ key, model, schema: PAGE_SCHEMA, thinking: "low", parts: [
         { text: span === 2 ? `PAGES ${p + 1}–${p + 2} of ${pdf.pageCount}:` : `PAGE ${p + 1} of ${pdf.pageCount}:` }, pdfPart(await pdf.chunk(p, p + span)),
-        { text: `TASK: Read question ${d.question_number || ""}${d.chapter_name_en ? ` (chapter "${d.chapter_name_en}")` : ""} again, very carefully. It starts on the first page given${span === 2 ? " and continues on the second page" : ""}. Return ONLY that one question, complete: its text and all four options in English and in Hindi exactly as printed, printed answer, exam year and figure. Ignore every other question.\n${PAGE_RULES}` }] });
+        { text: `TASK: Read question ${d.question_number || ""}${d.chapter_name_en ? ` (chapter "${d.chapter_name_en}")` : ""} again, very carefully. It starts on the first page given${span === 2 ? " and continues on the second page" : ""}. Return ONLY that one question, complete: its text and all four options in English and in Hindi exactly as printed, printed answer, exam year and figure. Ignore every other question.\n${PAGE_RULES}${askText}` }] });
       return (out.questions || []).find(x => qNum(x) === qNum(d)) || (out.questions?.length === 1 ? out.questions[0] : null);
     };
     const canTwo = p + 1 < pdf.pageCount;
@@ -614,10 +622,10 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
       const n = normalize(r, p, span);
       SRC_FIELDS.forEach(f => { if (n[f]) q[f] = n[f]; });
       q.printed_lang = n.printed_lang;
-      if (!q.exam_year && n.exam_year) q.exam_year = n.exam_year;
+      if ((ask || !q.exam_year) && n.exam_year) q.exam_year = n.exam_year;
       pdfKey = n.printed_answer;
-      if (n.has_figure && !q.diagram) { try { q.diagram = await pdf.crop(n.figure_page, n.figure_box); } catch { notes.push("Figure crop nahi hua"); } }
-      if (n.options_are_figures && !q.option_diagram) { try { q.option_diagram = await pdf.crop(n.figure_page, n.options_box); } catch { notes.push("Option figures crop nahi hue"); } }
+      if (n.has_figure && (recrop || !q.diagram)) { try { q.diagram = (await pdf.crop(n.figure_page, n.figure_box)) || q.diagram; } catch { notes.push("Figure crop nahi hua"); } }
+      if (n.options_are_figures && (recrop || !q.option_diagram)) { try { q.option_diagram = (await pdf.crop(n.figure_page, n.options_box)) || q.option_diagram; } catch { notes.push("Option figures crop nahi hue"); } }
       q.has_figure = !!(q.diagram || n.has_figure); q.options_are_figures = !!(q.option_diagram || n.options_are_figures);
     } else notes.push("PDF page par ye question dobara nahi mila (purana text rakha)");
   } else notes.push("Is question ki PDF ya page nahi mila (sirf explanation dobara likhi)");
@@ -625,9 +633,10 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL }) {
   const answer = item.printed_answer || pdfKey; // the PDF's answer, never Gemini's
   let sol = null;
   if (answer) {
+    const askExplain = ask ? `\n\nCURRENT EXPLANATION (JSON):\n${JSON.stringify({ solution_en: d.solution_short_en || "", solution_hi: d.solution_short_hi || "" })}\n\nADMIN INSTRUCTION (may be in Hindi, English or Hinglish): """${ask}"""\nFollow what it says about the explanation (length, style, what to add or correct). If it is not about the explanation, return the current explanation unchanged when it is complete in both languages and reaches correct_option. correct_option never changes.` : "";
     const payload = [{ index: 0, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q), correct_option: answer }];
     const figs = [...(q.diagram ? [{ text: "FIGURE for index 0:" }, imgPart(q.diagram)] : []), ...(q.option_diagram ? [{ text: "OPTION FIGURES (A)–(D) for index 0:" }, imgPart(q.option_diagram)] : [])];
-    const r = await callGemini({ key, model, schema: EXPLAIN_SCHEMA, thinking: "low", parts: [{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: EXPLAIN_RULES }] });
+    const r = await callGemini({ key, model, schema: EXPLAIN_SCHEMA, thinking: "low", parts: [{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: EXPLAIN_RULES + askExplain }] });
     const a = (r?.answers || [])[0];
     if (a) sol = { answer, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
   }

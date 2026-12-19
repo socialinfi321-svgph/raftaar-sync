@@ -33,6 +33,9 @@ After all pages are done, the app goes through the questions in reading order (p
   from its PDF page (and the next page), copying English and Hindi as printed, then writes the explanation
   (English + Hindi) for the PDF answer. Two Gemini calls per question. The answer is never changed; text the
   re-read returns empty keeps its old value. The question stays in Review with its new reasons.
+- **Prompt dekar theek karo** (optional, one question): type what to fix in your own words. Gemini starts from the
+  current question (including unsaved "Text edit" changes), does what you ask and leaves the rest. A prompt about the
+  diagram crops it again. The answer still stays the PDF's.
 - **Sab approve karo**: every held question that has an answer goes to the Question Bank (local). From there
   **Supabase mein bhejo** sends them to the real database. Questions without an answer stay in Review.
 

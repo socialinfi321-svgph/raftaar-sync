@@ -212,3 +212,4 @@
 .sb-group{border:1px solid #e7ecf0;border-radius:10px;padding:12px}.sb-group-head{display:flex;justify-content:space-between;font-size:12px;margin-bottom:8px;color:#52606d}.sb-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .sb-targets .soft-btn.picked{border-color:#0786b4;background:#eaf6fa;box-shadow:0 0 0 2px #0786b433}
 .review-bulk{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}.review-bulk .soft-btn:disabled,.icon-btn:disabled{opacity:.55;cursor:not-allowed}
+.review-ask{display:grid;gap:8px;background:#f5fbfd;border:1px solid #cfe6ee;border-radius:9px;padding:11px}.review-ask textarea{width:100%;min-height:66px;resize:vertical;border:1px solid #dbe5ea;border-radius:8px;padding:10px 11px;font-size:13px;line-height:1.5;color:#25313e;background:#fff}.review-ask>div{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.review-ask small{font-size:11px;color:#6e7a87}

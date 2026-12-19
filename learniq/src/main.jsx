@@ -137,16 +137,16 @@ function App() {
   // "Gemini se theek karo": read the question again from its PDF page + explanation for the PDF answer
   const [fixing, setFixing] = useState(() => new Set());
   const [reviewBusy, setReviewBusy] = useState("");
-  async function fixOne(id) {
+  async function fixOne(id, instruction = "") {
     setFixing(f => new Set(f).add(id));
-    try { return await fixPending({ itemId: id, key: geminiKey, model: modelName }); }
+    try { return await fixPending({ itemId: id, key: geminiKey, model: modelName, instruction }); }
     finally { setFixing(f => { const n = new Set(f); n.delete(id); return n; }); }
   }
-  async function fixReview(item) {
+  async function fixReview(item, instruction = "") {
     if (!busy) clearStop(); // an earlier failure must not block a new try
     configureLimiter({ rpm, maxInFlight: parallel });
     try {
-      const r = await fixOne(item.id);
+      const r = await fixOne(item.id, instruction);
       flash(`Q${item.question_number || ""}: ${r.reasons.length ? `theek kiya · abhi bhi dekhna: ${r.reasons[0]}` : "theek ho gaya, koi dikkat nahi bachi"}`);
     } catch (e) { flash(`Gemini se theek nahi hua: ${String(e.message).slice(0, 160)}`); }
     await refresh();
@@ -575,7 +575,14 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
   const [editMode, setEditMode] = useState(false);
   const [edits, setEdits] = useState({});
   const [busy, setBusy] = useState(false);
+  const [askOpen, setAskOpen] = useState(false);
+  const [ask, setAsk] = useState("");
   const v = f => (f in edits ? edits[f] : data[f]) || "";
+  // "Prompt dekar theek karo": text typed in "Text edit" is saved first, so Gemini starts from it
+  async function fixWithPrompt() {
+    if (Object.keys(edits).length) { const next = { ...data, ...edits }; await db.pending_questions.update(item.id, { data: next }); setData(next); setEdits({}); }
+    await onFix(item, ask.trim());
+  }
   // figure changes are saved on the held question at once, so they are kept even before approval
   async function patchDiagram(patch) { const next = { ...data, ...patch }; setData(next); await db.pending_questions.update(item.id, { data: next }); }
   async function go() {
@@ -588,11 +595,16 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
       <b>Q{item.question_number || item.seq + 1}</b><span className="review-file">{item.file_name} · {data.chapter_name_en}{data.page ? ` · page ${data.page}` : ""}</span>
       <div className="review-actions">
         <button className="icon-btn" disabled={fixing || busy} onClick={() => onFix(item)}><Sparkles size={13} /> {fixing ? "Gemini theek kar raha hai…" : item.fixed_at ? "Gemini se dobara theek karo" : "Gemini se theek karo"}</button>
+        <button className="icon-btn" disabled={fixing || busy} onClick={() => setAskOpen(!askOpen)}><Sparkles size={13} /> {askOpen ? "Prompt band" : "Prompt dekar theek karo"}</button>
         <button className="icon-btn" onClick={() => setEditMode(!editMode)}><Pencil size={13} /> {editMode ? "Edit band" : "Text edit"}</button>
         <button className="icon-btn danger" onClick={() => onReject(item)} disabled={busy}><Trash2 size={13} /> Hatao</button>
       </div>
     </div>
     <div className="review-reasons">{(item.reasons || []).map((r, i) => <span key={i}><AlertCircle size={13} /> {r}</span>)}</div>
+    {askOpen && <div className="review-ask">
+      <textarea autoFocus maxLength={1000} value={ask} disabled={fixing} onChange={e => setAsk(e.target.value)} placeholder="Likho kya theek karna hai. Jaise: option B ka formula galat hai, PDF se dekh kar theek karo · explanation aur aasaan karo · diagram dobara crop karo" />
+      <div><small>Answer PDF wala hi rahega.</small><button className="primary-btn" disabled={!ask.trim() || fixing || busy} onClick={fixWithPrompt}>{fixing ? <><span className="spinner" /> Theek ho raha hai…</> : <><Sparkles size={14} /> Is prompt se theek karo</>}</button></div>
+    </div>}
 
     {editMode ? <div className="edit-grid review-edit">{SRC_FIELDS.map(f => <label key={f} className={f.startsWith("question") ? "span2" : ""}>{f}{(item.locked || []).includes(f) ? " · PDF mein chhapa" : ""}{f.startsWith("question") ? <textarea value={v(f)} onChange={e => setEdits({ ...edits, [f]: e.target.value })} /> : <input value={v(f)} onChange={e => setEdits({ ...edits, [f]: e.target.value })} />}</label>)}</div> : <>
       {v("question_text_en") && <p className="review-q"><MathText text={v("question_text_en")} /></p>}
