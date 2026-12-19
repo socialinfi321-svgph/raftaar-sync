@@ -2,7 +2,7 @@
  * Learniq extraction pipeline — simple, fast, nothing changed behind your back.
  *
  * Per page, all pages in parallel under one shared limit (gemini.js):
- *   1. Extract: ONE call with only that page. The PDF prints English AND Hindi; both are copied exactly as printed.
+ *   1. Extract: ONE call with a PICTURE of only that page (the hidden text of Hindi PDFs is often damaged). The PDF prints English AND Hindi; both are copied exactly as printed.
  *      Nothing is translated by AI. A language missing in the PDF stays empty and the question goes to Review.
  *      A question cut off at the bottom is read again from just those two pages.
  *   2. Figures are cropped from that same page at high resolution.
@@ -21,9 +21,11 @@
  * resumes where it stopped (runPipeline({ runId })).
  */
 import { db, emptyQuestion } from "./db.js";
-import { callGemini, runPool, resetLimiter, stopAll, clearStop, limiterStats, limits, isOnline, FatalError } from "./gemini.js";
+import { callGemini, runPool, resetLimiter, stopAll, clearStop, limiterStats, limits, FatalError } from "./gemini.js";
 import { openPdf } from "./pdf.js";
-import { fixMath, mathProblem, withoutMath } from "./math.js";
+import { chapterName } from "./chapters.js";
+import { brokenHindi, brokenHindiIn, brokenHindiRow, cleanYear } from "./hindi.js";
+import { fixMath, repairLost, mathProblem, withoutMath } from "./math.js";
 
 export const DEFAULT_MODEL = "gemini-2.5-flash";
 export const RETIRED_MODELS = ["gemini-2.5-pro"]; // closed to new API users
@@ -64,6 +66,7 @@ You read a scanned MCQ question bank for Indian exams (NEET / JEE / CBSE, NCERT 
 
 COPY WHAT IS PRINTED — NEVER TRANSLATE
 - The PDF prints each question in English AND Hindi. Copy the English into the _en fields and the Hindi into the _hi fields, each EXACTLY as printed. Never translate, rewrite or fill one language from the other. If a language is really not printed for a question, leave its fields "".
+- HINDI: read the letters you SEE on the page picture and write correct, complete Devanagari words: every matra, conjunct (संयुक्त अक्षर), anusvara ं, chandrabindu ँ, visarga ः, nukta and halant in its place. Never put a space inside a word ("धारा", not "धा रा"; "किसी", not "कि सी"), never repeat a syllable ("सुग्राहिता", not "सुग्रासुग्राहि ता"), and join a word that is split across two lines. Before you return, read every Hindi field again and compare it with the page: each word must be a real, correctly spelled Hindi or scientific word. Only the spelling is checked: never reword, shorten or translate, and never touch formulas, numbers, units or the order of the options.
 - printed_language: "both" if the question is printed in both languages, "en" if only in English, "hi" if only in Hindi.
 - An option printed as "English / Hindi" on one line: the English part goes only into _en, the Hindi part only into _hi. Never put both parts in one field and never write a part twice.
 - Copy EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). No markdown, no option labels like "(A)" or "1." inside option text.
@@ -73,7 +76,7 @@ COPY WHAT IS PRINTED — NEVER TRANSLATE
 
 STRUCTURE
 - question_number: the printed number, e.g. "23". column: 1 = left or single column, 2 = right column. y: top of the question on a 0–1000 scale of its page.
-- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", running page headers or footers): text exactly as printed, its y, name_en and name_hi (the chapter name in English and in Hindi as printed; "" if that language is not printed).
+- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", running page headers or footers): text exactly as printed, its y, name_en and name_hi (ONLY the name of the chapter in English and in Hindi, without its number, the subject, class, board or words like "Objective Questions": "PHYSICS · 2. CURRENT ELECTRICITY" → "Current Electricity"; "" if that language is not printed).
 - chapter_heading (per question and per answer-key entry): the text of the chapter heading printed ABOVE it on this page, or "" if no chapter heading is printed above it on this page.
 - starts_with_continuation: true if the top of the first page only continues a question from the page before. Do not return that text as a question.
 - continues_on_next_page: true if the question or its options are cut off at the bottom of the page.
@@ -108,12 +111,9 @@ const ABCD = s => { const m = String(s || "").toUpperCase().match(/[ABCD1-4]/); 
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const short = err => String(err?.message || err).slice(0, 140);
 const chunksOf = (list, n) => { const out = []; for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n)); return out; };
-const pdfPart = data => ({ inline_data: { mime_type: "application/pdf", data } });
-// pages s..e-1 for Gemini. Online, Vercel refuses requests over 4.5 MB: heavier pages go as pictures instead of PDF.
-const MAX_ONLINE_PDF = 3_900_000;
+// Pages s..e-1 for Gemini, always as PICTURES, never as PDF: the hidden text inside many Hindi PDFs is damaged
+// ("धा रा" for "धारा") and Gemini would copy it. The picture shows what is really printed.
 const pageParts = async (pdf, s, e) => {
-  const data = await pdf.chunk(s, e);
-  if (!isOnline() || data.length <= MAX_ONLINE_PDF) return [pdfPart(data)];
   const out = []; for (let p = s; p < e; p++) out.push(imgPart(await pdf.pageImage(p)));
   return out;
 };
@@ -186,7 +186,7 @@ function normalize(r, page, span = 1) {
   SRC_FIELDS.forEach(f => { q[f] = clean(r[f]); });
   q.printed_lang = ["en", "hi", "both"].includes(r.printed_language) ? r.printed_language : (q.question_text_en ? "en" : "hi");
   q.printed_answer = ABCD(r.printed_answer);
-  q.exam_year = clean(r.exam_year).replace(/^[\[(【{\s]+|[\])】}\s.,;:]+$/g, ""); // "[NEET 2019]" → "NEET 2019"; nothing printed → ""
+  q.exam_year = cleanYear(clean(r.exam_year)); // "[NEET 2019]" → "NEET 2019"; nothing printed → ""
   q.cont = !!r.continues_on_next_page;
   q.figure_page = page + clamp((Number(r.figure_page) || 1) - 1, 0, span - 1);
   q.has_figure = !!r.has_figure && validBox(r.figure_box);
@@ -219,6 +219,8 @@ function codeChecks(q) {
   const badMath = SRC_FIELDS.map(f => [f, mathProblem(q[f])]).filter(([, m]) => m);
   if (badMath.length) issues.push(`Formula theek nahi (${badMath.map(([f, m]) => `${f}: ${m}`).join("; ")})`);
   const left = untranslatedFields(q);
+  const broken = brokenHindiIn(q);
+  if (broken.length) issues.push(`Hindi ke shabd toote lag rahe hain (${broken.slice(0, 4).join(", ")})`);
   if (left.length) issues.push(`English/Hindi text PDF se poora nahi mila (${left.join(", ")})`);
   const bad = PAIRS.filter(([e, h]) => q[e] && q[h] && numbersIn(q[e]) !== numbersIn(q[h])).map(([e]) => e.replace("_en", ""));
   if (bad.length) issues.push(`Hindi aur English mein numbers alag hain (${bad.join(", ")})`);
@@ -523,6 +525,13 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
   const now = new Date().toISOString();
   merged.forEach((q, i) => { q.seq = i; });
   const saved = merged.filter(q => !q.issues.length), held = merged.filter(q => q.issues.length);
+  // the saved name is only the chapter's name (chapters.js); a name typed by the admin is kept as typed
+  chapters.forEach(c => {
+    if (meta.chapterEn && c.name_en === meta.chapterEn) return;
+    const n = chapterName(c.name_en, c.name_hi), file_ = chapterName(fallbackName, meta.chapterHi);
+    const use = n.name_en ? n : file_.name_en ? file_ : c;
+    c.name_en = use.name_en; c.name_hi = use.name_hi;
+  });
   const toRow = (q, importId) => {
     const c = chapters.get(q.chapter);
     const row = { ...emptyQuestion, subject, chapter_name_en: c?.name_en || fallbackName, chapter_name_hi: c?.name_hi || meta.chapterHi || fallbackName, created_at: now };
@@ -598,20 +607,94 @@ export async function approvePending({ item, answer, edits = {} }) {
 // question and changes what the admin asked for; a figure is cropped again if the instruction is about the figure.
 // The answer still stays the PDF's.
 const ABOUT_FIGURE = /diagram|daigram|digram|figure|image|photo|crop|circuit|चित्र|आरेख|डायग्राम|फोटो/i;
+// the prompt is only about the explanation → the PDF page is not read again (faster, and nothing else can change)
+const ABOUT_EXPLANATION = /expl|solution|samjh|vyakhya|व्याख्या|समझा|स्पष्टीकरण|हल/i;
+const ABOUT_QUESTION = /question|quetion|sawal|prashn|option|vikalp|year|saal|प्रश्न|सवाल|विकल्प|वर्ष/i;
 export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instruction = "" }) {
-  const ask = clean(instruction).slice(0, 1000);
   const item = await db.pending_questions.get(itemId);
   if (!item) throw new Error("Ye question ab Review mein nahi hai.");
+  const { data, reasons, answer, sol, explanationChanged } = await rework({ item, key, model, instruction });
+  await db.pending_questions.update(itemId, {
+    data, reasons, printed_answer: answer || "", locked: lockedFor(data.printed_lang),
+    ai_answer: sol ? answer : item.ai_answer || "", ai_reason: sol ? [data.solution_short_en, data.solution_short_hi].filter(Boolean).join(" · ") : item.ai_reason || "",
+    fixed_at: new Date().toISOString()
+  });
+  return { reasons, answer, explanationChanged };
+}
+
+/* ---- Question Bank: the same for a question already saved here ("Gemini se check karo"). The saved answer never
+ * changes. The old values of what changed are kept on the row (gemini_before) until the next fix or edit: undoSaved(). ---- */
+const CHECK_ALL = "Check this question fully against the page: wording, spelling, Hindi matras, all four options, formulas, units and exam year. Correct every mistake. Change nothing that is already right.";
+export async function fixSaved({ id, key, model = DEFAULT_MODEL, instruction = "" }) {
+  const q = await db.questions.get(id);
+  if (!q) throw new Error("Ye question ab Question Bank mein nahi hai.");
+  const { data, reasons } = await rework({ key, model, instruction: clean(instruction) || CHECK_ALL, saved: true,
+    item: { data: q, import_id: q.import_id, printed_answer: q.correct_option || "", reasons: [] } });
+  const cur = await db.questions.get(id);
+  if (!cur) throw new Error("Ye question beech mein delete ho gaya.");
+  const patch = {}, before = {};
+  for (const f of [...TEXT_FIELDS, "exam_year", "diagram", "option_diagram", "diagram_svg", "diagram_spec"]) {
+    if ((data[f] ?? "") !== (cur[f] ?? "")) { patch[f] = data[f] ?? ""; before[f] = cur[f] ?? ""; }
+  }
+  const changed = Object.keys(patch);
+  if (changed.length) await db.questions.update(id, { ...patch, gemini_before: before });
+  return { changed, before, after: patch, reasons: reasons.filter(r => r !== DIAGRAM_REASON) };
+}
+// The admin's message → which saved questions it means and what to fix in each: { items: [{ id, instruction }], message }.
+// message = what could not be matched (e.g. the number exists in two chapters). Only finds; changes nothing.
+const FIND_SCHEMA = obj({ items: { type: "ARRAY", items: obj({ id: INT, instruction: STR }, ["id", "instruction"]) }, message: STR }, ["items", "message"]);
+const FIND_BATCH = 150;
+export async function findQuestions({ text, key, model = DEFAULT_MODEL }) {
+  const ask = clean(text).slice(0, 3000);
+  const rows = (await db.questions.toArray()).sort((a, b) => (a.import_id ?? 0) - (b.import_id ?? 0) || (a.seq ?? a.id) - (b.seq ?? b.id));
+  const withSolution = ABOUT_EXPLANATION.test(ask);
+  const view = q => ({ id: q.id, n: q.question_number || "", chapter: q.chapter_name_en || "", subject: q.subject || "", en: q.question_text_en || "", hi: q.question_text_hi || "",
+    options_en: ["a", "b", "c", "d"].map(k => q[`option_${k}_en`] || "").join(" | "), options_hi: ["a", "b", "c", "d"].map(k => q[`option_${k}_hi`] || "").join(" | "),
+    exam_year: q.exam_year || "", has_diagram: !!(q.diagram || q.option_diagram), ...(withSolution ? { explanation_en: q.solution_short_en || "", explanation_hi: q.solution_short_hi || "" } : {}) });
+  const batches = chunksOf(rows, FIND_BATCH);
+  // numbers found in more than one chapter are worked out here, over all batches
+  const places = new Map();
+  rows.forEach(q => { const n = String(q.question_number || ""); if (!n) return; if (!places.has(n)) places.set(n, new Set()); places.get(n).add(q.chapter_name_en || ""); });
+  const repeated = [...places].filter(([, c]) => c.size > 1).map(([n]) => n);
+  const chapters = [...new Set(rows.map(q => q.chapter_name_en).filter(Boolean))];
+  const found = new Map(), messages = [];
+  for (const batch of batches) {
+    const r = await callGemini({ key, model, schema: FIND_SCHEMA, thinking: "low", parts: [
+      { text: `SAVED QUESTIONS (JSON)${batches.length > 1 ? " — one part of the whole list" : ""}:\n${JSON.stringify(batch.map(view))}` },
+      { text: `\nALL CHAPTERS: ${JSON.stringify(chapters)}\nNUMBERS USED IN MORE THAN ONE CHAPTER: ${JSON.stringify(repeated)}\n\nADMIN MESSAGE (Hindi, English or Hinglish): """${ask}"""
+
+TASK: Find which of the saved questions the admin means, and what is to be corrected in each one. Do not correct anything yourself.
+- A question number in the message ("Q5", "5 number", "5 aur 12", "10 se 15") is n, the number printed in the PDF. It is the id only if the admin says "id".
+- The admin may also describe a question by its words or topic, by chapter, or by a kind of mistake ("jinme Hindi tooti hai", "jiska formula galat hai"): then return every question that really fits.
+- If a number is in the list of numbers used in more than one chapter and the message (or an earlier part of it) does not tell the chapter, do NOT return it; ask in message which chapter is meant.
+- items.instruction: what the admin wants corrected in THAT question, in the admin's own words, without the parts about other questions; "" if the admin only wants it checked.
+- message: short Hinglish (Roman letters) note only if something was unclear; else "".${batches.length > 1 ? " Do not mention a question that is simply not in this part of the list." : " Also name the questions that were not found."}
+- Return nothing that the message does not ask for.` }] });
+    for (const it of r?.items || []) { const id = Number(it.id); if (batch.some(q => q.id === id) && !found.has(id)) found.set(id, clean(it.instruction)); }
+    if (clean(r?.message) && !messages.includes(clean(r.message))) messages.push(clean(r.message));
+  }
+  return { items: rows.filter(q => found.has(q.id)).map(q => ({ id: q.id, instruction: found.get(q.id) })), message: messages.join(" ") };
+}
+export async function undoSaved(id) {
+  const q = await db.questions.get(id);
+  if (q?.gemini_before) await db.questions.update(id, { ...q.gemini_before, gemini_before: null });
+}
+
+// The work itself, for a held item or a saved question (saved: true). Writes nothing.
+async function rework({ item, key, model, instruction, saved = false }) {
+  const ask = clean(instruction).slice(0, 1000);
   const d = item.data;
   const q = { ...d, page: Math.max(0, (Number(d.page) || 1) - 1), printed_lang: d.printed_lang || "both", diagram: d.diagram || "", option_diagram: d.option_diagram || "",
     has_figure: !!d.diagram, options_are_figures: !!d.option_diagram };
   const notes = [];
   let pdfKey = "";
   const recrop = !!ask && ABOUT_FIGURE.test(ask);
-  const current = JSON.stringify(Object.fromEntries([...SRC_FIELDS, "exam_year"].map(f => [f, d[f] || ""])));
+  const current = JSON.stringify(Object.fromEntries([...SRC_FIELDS, "exam_year"].map(f => [f, fixMath(d[f] || "")])));
   const askText = ask ? `\n\nCURRENT QUESTION (JSON, as saved now):\n${current}\n\nADMIN INSTRUCTION (may be in Hindi, English or Hinglish): """${ask}"""\nStart from the CURRENT QUESTION and check it against the page. Do exactly what the admin asks; where it conflicts with the copying rules above, the admin's instruction wins. Return every field the instruction is not about unchanged from the CURRENT QUESTION. printed_answer is always the one printed in the PDF.` : "";
   const im = await db.imports.get(item.import_id);
-  if (im?.file_blob && d.page) {
+  const onlyExplanation = !!ask && !recrop && ABOUT_EXPLANATION.test(ask) && !ABOUT_QUESTION.test(ask) && !!item.printed_answer;
+  if (onlyExplanation) { /* the question stays as it is */ }
+  else if (im?.file_blob && d.page) {
     const blob = im.file_blob instanceof Blob ? im.file_blob : new Blob([im.file_blob]);
     const pdf = await openPdf(new Uint8Array(await blob.arrayBuffer()));
     const p = q.page;
@@ -624,8 +707,16 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instructi
     };
     const canTwo = p + 1 < pdf.pageCount;
     let span = canTwo && (item.reasons || []).some(x => /agle page/i.test(x)) ? 2 : 1;
-    let r = await reread(span);
-    if (canTwo && span === 1 && (!r || r.continues_on_next_page)) { span = 2; r = (await reread(2)) || r; }
+    let r = null, failed = "";
+    try {
+      r = await reread(span);
+      if (canTwo && span === 1 && (!r || r.continues_on_next_page)) { span = 2; r = (await reread(2)) || r; }
+    } catch (err) {
+      // with a prompt, a page that could not be read must not stop the explanation from being rewritten
+      if (!ask || (err.fatal && err.kind !== "network")) throw err;
+      if (err.fatal) clearStop();
+      failed = `PDF page dobara nahi padha gaya, sirf explanation badli (${short(err)})`;
+    }
     if (r) {
       const n = normalize(r, p, span);
       SRC_FIELDS.forEach(f => { if (n[f]) q[f] = n[f]; });
@@ -635,18 +726,31 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instructi
       if (n.has_figure && (recrop || !q.diagram)) { try { q.diagram = (await pdf.crop(n.figure_page, n.figure_box)) || q.diagram; } catch { notes.push("Figure crop nahi hua"); } }
       if (n.options_are_figures && (recrop || !q.option_diagram)) { try { q.option_diagram = (await pdf.crop(n.figure_page, n.options_box)) || q.option_diagram; } catch { notes.push("Option figures crop nahi hue"); } }
       q.has_figure = !!(q.diagram || n.has_figure); q.options_are_figures = !!(q.option_diagram || n.options_are_figures);
-    } else notes.push("PDF page par ye question dobara nahi mila (purana text rakha)");
+    } else if (failed) notes.push(failed);
+    else notes.push("PDF page par ye question dobara nahi mila (purana text rakha)");
+  } else if (ask) {
+    // no PDF saved: the text can still be corrected from the instruction, but not compared with the page
+    const out = await callGemini({ key, model, schema: PAGE_SCHEMA, thinking: "low", parts: [
+      { text: `TASK: No page is available. Return exactly ONE question: the CURRENT QUESTION below, corrected as the admin asks. Correct only clear mistakes (broken or misspelled words, broken formulas); never invent or guess missing content. has_figure and options_are_figures are false, printed_answer is "".\n${PAGE_RULES}${askText}` }] });
+    const r = (out.questions || [])[0];
+    if (r) { const n = normalize(r, q.page); SRC_FIELDS.forEach(f => { if (n[f]) q[f] = n[f]; }); }
+    notes.push("Is question ki PDF save nahi hai, isliye page se milaya nahi gaya");
   } else notes.push("Is question ki PDF ya page nahi mila (sirf explanation dobara likhi)");
+  if (saved && pdfKey && item.printed_answer && pdfKey !== item.printed_answer) notes.push(`Answer dekho: PDF mein ${pdfKey} lag raha hai, save hai ${item.printed_answer} (badalna ho to Edit karo)`);
 
   const answer = item.printed_answer || pdfKey; // the PDF's answer, never Gemini's
   let sol = null;
   if (answer) {
-    const askExplain = ask ? `\n\nCURRENT EXPLANATION (JSON):\n${JSON.stringify({ solution_en: d.solution_short_en || "", solution_hi: d.solution_short_hi || "" })}\n\nADMIN INSTRUCTION (may be in Hindi, English or Hinglish): """${ask}"""\nFollow what it says about the explanation (length, style, what to add or correct). If it is not about the explanation, return the current explanation unchanged when it is complete in both languages and reaches correct_option. correct_option never changes.` : "";
+    const askExplain = ask ? `\n\nCURRENT EXPLANATION (JSON):\n${JSON.stringify({ solution_en: fixMath(d.solution_short_en || ""), solution_hi: fixMath(d.solution_short_hi || "") })}\n\nADMIN INSTRUCTION (may be in Hindi, English or Hinglish): """${ask}"""\n${saved && !ABOUT_EXPLANATION.test(ask) ? "Check the current explanation: the working, formulas and Hindi spelling. If it is right and reaches correct_option, return it unchanged in both languages; otherwise correct only what is wrong." : "The admin is not happy with the current explanation. Do exactly what the admin asks, whichever language the instruction is written in; about length, style and content it wins over the rules above. Write the explanation NEW in both solution_en and solution_hi — do not return the current text again."} Repair every broken formula (e.g. "rac{a}{b}" was \\frac{a}{b}, " au" was \\tau). The instruction may also mention the question, options or figure: that part is done separately, ignore it here. correct_option never changes, even if the admin asks.` : "";
     const payload = [{ index: 0, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q), correct_option: answer }];
     const figs = [...(q.diagram ? [{ text: "FIGURE for index 0:" }, imgPart(q.diagram)] : []), ...(q.option_diagram ? [{ text: "OPTION FIGURES (A)–(D) for index 0:" }, imgPart(q.option_diagram)] : [])];
-    const r = await callGemini({ key, model, schema: EXPLAIN_SCHEMA, thinking: "low", parts: [{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: EXPLAIN_RULES + askExplain }] });
+    const r = await callGemini({ key, model, schema: EXPLAIN_SCHEMA, thinking: "low", temperature: ask && !saved ? 0.5 : 0.1, parts: [{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: EXPLAIN_RULES + askExplain }] });
     const a = (r?.answers || [])[0];
     if (a) sol = { answer, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
+    else if (d.solution_short_en || d.solution_short_hi) { // no reply: the old explanation is kept, not wiped
+      sol = { answer, solution_en: d.solution_short_en || "", solution_hi: d.solution_short_hi || "" };
+      notes.push("Gemini ne nayi explanation nahi di (purani rakhi)");
+    }
   }
   const fixed = fixRepeats(q);
   const reasons = [...codeChecks(fixed), ...answerChecks(fixed, answer, sol), ...notes,
@@ -654,10 +758,83 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instructi
   const data = { ...d };
   [...TEXT_FIELDS, "exam_year", "correct_option", "printed_lang", "diagram", "option_diagram"].forEach(f => { data[f] = fixed[f] ?? data[f]; });
   if (data.diagram !== d.diagram) { data.diagram_svg = ""; data.diagram_spec = ""; }
-  await db.pending_questions.update(itemId, {
-    data, reasons, printed_answer: answer || "", locked: lockedFor(fixed.printed_lang),
-    ai_answer: sol ? answer : item.ai_answer || "", ai_reason: sol ? [fixed.solution_short_en, fixed.solution_short_hi].filter(Boolean).join(" · ") : item.ai_reason || "",
-    fixed_at: new Date().toISOString()
+  return { data, reasons, answer, sol, explanationChanged: data.solution_short_en !== (d.solution_short_en || "") || data.solution_short_hi !== (d.solution_short_hi || "") };
+}
+
+/* ---- Question Bank: Hindi that was saved broken ("धा रा") is read again from pictures of its PDF pages ----
+ * One call per page. Only the Hindi changes: English, answer, figure and everything else stay. A new text is taken only
+ * if it is not broken and has the same numbers as the old one. Returns { fixed, left, noPdf }. */
+const HI_FIELDS = LANG_FIELDS.hi;
+const HINDI_SCHEMA = obj({ questions: { type: "ARRAY", items: obj({ index: INT, ...Object.fromEntries(HI_FIELDS.map(f => [f, STR])), solution_short_hi: STR }, ["index", ...HI_FIELDS, "solution_short_hi"]) } }, ["questions"]);
+const HINDI_RULES = `
+TASK: The Hindi of the questions above was saved broken: spaces inside words, repeated syllables, missing matras. Find each question on the page picture(s) by its number and English text, and copy its Hindi question and four Hindi options again EXACTLY as printed.
+- Read the letters you SEE. Correct, complete Devanagari words: every matra, conjunct, anusvara, chandrabindu, visarga, nukta and halant. No space inside a word, no repeated syllable; join words split across lines.
+- Never reword, shorten or translate. Keep formulas exactly as in the saved text ($…$ LaTeX), and numbers, units and the order of the options. No option labels like "(A)".
+- A field that is not printed on these pages: return "".
+- solution_short_hi is not printed in the PDF: if it is given, return it with only its broken words repaired; else "".
+- Compare every Hindi word with the page once more before you return. Return every index.`;
+export async function fixHindi({ key, model = DEFAULT_MODEL, onProgress = () => {} }) {
+  const rows = (await db.questions.toArray()).filter(brokenHindiRow);
+  const byPage = new Map();
+  rows.forEach(q => { const k = `${q.import_id}:${q.page}`; if (!byPage.has(k)) byPage.set(k, []); byPage.get(k).push(q); });
+  const pdfs = new Map();
+  const pdfOf = id => { if (!pdfs.has(id)) pdfs.set(id, (async () => { const im = id && await db.imports.get(id); return im?.file_blob ? openPdf(new Uint8Array(await new Blob([im.file_blob]).arrayBuffer())) : null; })()); return pdfs.get(id); };
+  let done = 0, fixed = 0, noPdf = 0, failed = 0;
+  onProgress(0, rows.length);
+  await runPool([...byPage.values()], 2, async list => {
+    const pdf = await pdfOf(list[0].import_id), p = (Number(list[0].page) || 0) - 1;
+    if (!pdf || p < 0 || p >= pdf.pageCount) { noPdf += list.length; done += list.length; onProgress(done, rows.length); return; }
+    const todo = new Map(list.map(q => [q.id, { q, patch: {} }]));
+    const need = ({ q, patch }) => [...HI_FIELDS.filter(f => q[f]), ...(brokenHindi(q.solution_short_hi).length ? ["solution_short_hi"] : [])].filter(f => patch[f] === undefined);
+    for (const span of [1, 2]) { // the next page only for questions not complete on the first
+      const want = [...todo.values()].filter(t => need(t).length);
+      if (!want.length || (span === 2 && p + 1 >= pdf.pageCount)) break;
+      const payload = want.map(({ q }, i) => ({ index: i, question_number: q.question_number || "", question_text_en: q.question_text_en, ...Object.fromEntries(HI_FIELDS.map(f => [f, q[f] || ""])), solution_short_hi: brokenHindi(q.solution_short_hi).length ? q.solution_short_hi : "" }));
+      let out;
+      try { out = await callGemini({ key, model, schema: HINDI_SCHEMA, thinking: "low", parts: [{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...(await pageParts(pdf, p, p + span)), { text: HINDI_RULES }] }); }
+      catch (err) { if (err.fatal) throw err; console.warn("Hindi fix", err); failed++; continue; }
+      for (const r of out.questions || []) {
+        const t = want[Number(r.index)]; if (!t) continue;
+        for (const f of need(t)) {
+          const v = fixMath(clean(r[f]));
+          if (v && HAS_DEV.test(v) === HAS_DEV.test(t.q[f]) && !brokenHindi(v).length && numbersIn(v) === numbersIn(t.q[f]) && !mathProblem(v) && !CHATTER.test(v)) t.patch[f] = v;
+        }
+      }
+    }
+    for (const { q, patch } of todo.values()) {
+      const cur = await db.questions.get(q.id); if (!cur) continue;
+      const change = Object.fromEntries(Object.entries(patch).filter(([f, v]) => cur[f] === q[f] && v !== cur[f])); // not over your own edit
+      if (Object.keys(change).length) await db.questions.update(q.id, change);
+      if (!brokenHindiRow({ ...cur, ...change })) fixed++;
+    }
+    done += list.length; onProgress(done, rows.length);
   });
-  return { reasons, answer };
+  return { fixed, left: rows.length - fixed, noPdf, failed };
+}
+
+/* ---- text saved earlier with lost backslashes ("rac{…}", " au"): repaired by code once when the app opens ---- */
+// chapters: true → also clean the chapter names (once: later your own edits of a name must stay)
+export async function repairSaved({ chapters = false } = {}) {
+  const chapterOf = row => {
+    if (!chapters) return {};
+    const n = chapterName(row.chapter_name_en, row.chapter_name_hi);
+    return n.name_en && (n.name_en !== row.chapter_name_en || n.name_hi !== row.chapter_name_hi) ? { chapter_name_en: n.name_en, chapter_name_hi: n.name_hi } : {};
+  };
+  const patchOf = row => Object.fromEntries(TEXT_FIELDS.filter(f => typeof row[f] === "string" && repairLost(row[f]) !== row[f]).map(f => [f, fixMath(row[f])]));
+  const yearOf = row => (row.exam_year && cleanYear(row.exam_year) !== row.exam_year ? { exam_year: cleanYear(row.exam_year) } : {}); // "BSEB, 2025 (A"
+  let n = 0;
+  for (const q of await db.questions.toArray()) {
+    const patch = { ...patchOf(q), ...yearOf(q), ...chapterOf(q) };
+    if (Object.keys(patch).length) { await db.questions.update(q.id, patch); n++; }
+  }
+  for (const item of await db.pending_questions.toArray()) {
+    const patch = { ...patchOf(item.data || {}), ...yearOf(item.data || {}), ...chapterOf(item.data || {}) };
+    if (!Object.keys(patch).length) continue;
+    const data = { ...item.data, ...patch };
+    const ok = fields => !fields.some(f => mathProblem(data[f]));
+    const reasons = (item.reasons || []).filter(r => !(/^Formula theek nahi/.test(r) && ok(SRC_FIELDS)) && !(/^Explanation mein formula theek nahi/.test(r) && ok(["solution_short_en", "solution_short_hi"])));
+    await db.pending_questions.update(item.id, { data, reasons, ai_reason: [data.solution_short_en, data.solution_short_hi].filter(Boolean).join(" · ") || item.ai_reason });
+    n++;
+  }
+  return n;
 }

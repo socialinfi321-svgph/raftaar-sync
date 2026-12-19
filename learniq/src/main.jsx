@@ -4,9 +4,10 @@ import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Cl
 import { db, COLUMNS, sortQuestions } from "./db.js";
 import { sleep, configureLimiter, runPool, clearStop, setOnline } from "./gemini.js";
 import { openPdf } from "./pdf.js";
-import { runPipeline, approvePending, fixPending, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
+import { runPipeline, approvePending, fixPending, fixSaved, findQuestions, undoSaved, fixHindi, repairSaved, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
 import { sendToSupabase, checkSupabase, groupsToConfirm, sentGroups, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
 import { makeCleanDiagram, svgUrl, shownDiagram } from "./diagram.js";
+import { brokenHindiRow } from "./hindi.js";
 import { splitMath, renderTex, mathHtml } from "./math.js";
 import "katex/dist/katex.min.css";
 import "./style.css";
@@ -72,7 +73,7 @@ function App() {
     setImports((await db.imports.toArray()).map(({ file_blob, ...im }) => im));
     setRuns(await listRuns());
   };
-  useEffect(() => { refresh(); }, []);
+  useEffect(() => { repairSaved({ chapters: !localStorage.getItem("learniq_chapters_clean") }).then(n => { localStorage.setItem("learniq_chapters_clean", "1"); if (n) flash(`${n} questions mein chapter ka naam / formula / saal theek kiya. Jo Supabase mein ja chuke hain unhe "Add again" se bhejo.`); }).catch(e => console.warn("repair", e)).finally(refresh); }, []);
   useEffect(() => { fetch("/api/status").then(r => r.ok ? r.json() : Promise.reject()).then(setServer).catch(() => setServer({ offline: true })); }, []);
   useEffect(() => { localStorage.setItem("learniq_gemini_key", apiKey); }, [apiKey]);
   useEffect(() => { localStorage.setItem("learniq_model", model); }, [model]);
@@ -147,7 +148,7 @@ function App() {
     configureLimiter({ rpm, maxInFlight: parallel });
     try {
       const r = await fixOne(item.id, instruction);
-      flash(`Q${item.question_number || ""}: ${r.reasons.length ? `theek kiya · abhi bhi dekhna: ${r.reasons[0]}` : "theek ho gaya, koi dikkat nahi bachi"}`);
+      flash(`Q${item.question_number || ""}: ${instruction && r.explanationChanged ? "explanation nayi likh di · " : ""}${r.reasons.length ? `theek kiya · abhi bhi dekhna: ${r.reasons[0]}` : "theek ho gaya, koi dikkat nahi bachi"}`);
     } catch (e) { flash(`Gemini se theek nahi hua: ${String(e.message).slice(0, 160)}`); }
     await refresh();
   }
@@ -179,6 +180,42 @@ function App() {
     setReviewBusy(""); await refresh();
     if (n) flash(`${n} questions Question Bank mein aa gaye. Asli database ke liye "Supabase mein bhejo" dabao.`);
   }
+  // Question Bank: broken Hindi ("धा रा") is read again from pictures of the PDF pages
+  const brokenCount = useMemo(() => allQuestions.filter(brokenHindiRow).length, [allQuestions]);
+  const [hindiBusy, setHindiBusy] = useState("");
+  async function repairHindi() {
+    if (!confirm(`${brokenCount} questions ki Hindi tooti hui lag rahi hai. PDF ke page ki photo se Gemini dobara padhe?\nSirf Hindi badlegi; English, answer aur diagram wahi rahenge.`)) return;
+    if (!busy) clearStop();
+    configureLimiter({ rpm, maxInFlight: parallel });
+    setHindiBusy("Hindi theek ho rahi hai…");
+    try {
+      const r = await fixHindi({ key: geminiKey, model: modelName, onProgress: (d, n) => setHindiBusy(`Hindi theek ho rahi hai ${d}/${n}`) });
+      flash(`${r.fixed} questions ki Hindi theek ho gayi${r.noPdf ? ` · ${r.noPdf} ki PDF save nahi hai (PDF dobara import karo)` : ""}${r.left - r.noPdf > 0 ? ` · ${r.left - r.noPdf} baaki (button dobara dabao ya Edit karo)` : ""}. Jo Supabase mein ja chuke hain unhe "Add again" se bhejo.`);
+    } catch (e) { flash(`Hindi theek karna ruka: ${String(e.message).slice(0, 160)}`); }
+    setHindiBusy(""); await refresh();
+  }
+  // Question Bank: "Gemini se check karo" for one question or the ticked ones
+  const [ticked, setTicked] = useState(() => new Set());
+  const [checking, setChecking] = useState(null); // ids in the open window; [] = Gemini finds the questions from the message
+  const tick = (ids, on) => setTicked(s => { const n = new Set(s); ids.forEach(id => (on ? n.add(id) : n.delete(id))); return n; });
+  const tickedIds = allQuestions.filter(q => ticked.has(q.id)).map(q => q.id);
+  async function findByText(text) {
+    if (!busy) clearStop();
+    configureLimiter({ rpm, maxInFlight: parallel });
+    return findQuestions({ text, key: geminiKey, model: modelName });
+  }
+  async function runCheck(items, onOne) { // items: [{ id, instruction }]
+    if (!busy) clearStop();
+    configureLimiter({ rpm, maxInFlight: parallel });
+    try {
+      await runPool(items, 2, async ({ id, instruction }) => {
+        onOne(id, { busy: true });
+        try { onOne(id, await fixSaved({ id, key: geminiKey, model: modelName, instruction })); }
+        catch (e) { onOne(id, { error: String(e.message).slice(0, 200) }); if (e.fatal) throw e; }
+      });
+    } catch (e) { flash(`Ruk gaya: ${String(e.message).slice(0, 160)}`); }
+    await refresh();
+  }
   async function reject(item) {
     if (!confirm(`Q${item.question_number} ko hata dein? Yeh question bank mein nahi jayega.`)) return;
     await db.pending_questions.delete(item.id); await refresh();
@@ -195,7 +232,7 @@ function App() {
     // keep the Supabase link (source_key) and send state from the stored row; clean repeated option text
     const cur = (await db.questions.get(editing.id)) || {};
     const keep = Object.fromEntries(["source_key", "synced", "synced_hash", "synced_at", "diagram_url", "option_diagram_url"].filter(f => cur[f] !== undefined).map(f => [f, cur[f]]));
-    await db.questions.put(fixRepeats({ ...editing, ...keep }));
+    await db.questions.put(fixRepeats({ ...editing, ...keep, gemini_before: null }));
     setEditing(null); await refresh(); flash("Question updated.");
   }
 
@@ -394,11 +431,11 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       </section>}
 
       {page === "database" && <section className="content wide-content">
-        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Is computer ka local database (asli Supabase mein "Supabase mein bhejo" se jata hai) · {allQuestions.length} records · PDF order</p></div><div className="head-actions"><button className="soft-btn primary-soft" onClick={openSupabase} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
+        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Is computer ka local database (asli Supabase mein "Supabase mein bhejo" se jata hai) · {allQuestions.length} records · PDF order</p></div><div className="head-actions">{(brokenCount > 0 || hindiBusy) && <button className="soft-btn" onClick={repairHindi} disabled={!!hindiBusy || busy}><Sparkles size={16} /> {hindiBusy || `Tooti Hindi theek karo (${brokenCount})`}</button>}<button className="soft-btn" onClick={() => setChecking(tickedIds)} disabled={!allQuestions.length || busy}><Sparkles size={16} /> Gemini se check karo{tickedIds.length ? ` (${tickedIds.length})` : ""}</button><button className="soft-btn primary-soft" onClick={openSupabase} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
         <div className="table-toolbar"><div className="toolbar-left"><div className="searchbox"><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search any column…" /></div><select className="chapter-select" value={chapterFilter} onChange={e => setChapterFilter(e.target.value)}><option value="">All chapters</option>{chapters.map(c => <option key={c}>{c}</option>)}</select></div><span>{filtered.length} rows</span></div>
-        <div className="table-wrap full-table"><table><thead><tr>{COLUMNS.map(c => <th key={c}>{c}</th>)}<th>diagram</th><th></th></tr></thead><tbody>
-          {filtered.map(q => <tr key={q.id}>{COLUMNS.map(c => <td key={c} className={`${c === "id" ? "id-cell" : ""} ${c.endsWith("_hi") ? "hindi-cell" : ""}`}>{c === "correct_option" ? <span className="answer-tag">{q[c]}</span> : c === "created_at" ? (q[c] ? new Date(q[c]).toLocaleString() : "—") : <div className="cell-clamp" title={q[c]}>{q[c] || <span className="null">NULL</span>}</div>}</td>)}<td>{shownDiagram(q) || q.option_diagram ? <img className="thumb" src={shownDiagram(q) || q.option_diagram} alt="diagram" /> : <span className="null">—</span>}</td><td className="actions-cell"><button className="icon-btn" onClick={() => setEditing({ ...q })}>Edit</button><button className="icon-btn danger" onClick={() => deleteQuestion(q.id)}><Trash2 size={15} /></button></td></tr>)}
-          {!filtered.length && <tr><td colSpan={COLUMNS.length + 2}><div className="empty-table"><Database size={25} /><b>No questions yet</b><span>Upload a PDF to populate this table.</span></div></td></tr>}
+        <div className="table-wrap full-table"><table><thead><tr><th><input type="checkbox" aria-label="Sab chuno" checked={!!filtered.length && filtered.every(q => ticked.has(q.id))} onChange={e => tick(filtered.map(q => q.id), e.target.checked)} /></th><th>PDF Q.</th>{COLUMNS.map(c => <th key={c}>{c}</th>)}<th>diagram</th><th></th></tr></thead><tbody>
+          {filtered.map(q => <tr key={q.id}><td><input type="checkbox" aria-label={`Question ${q.question_number || q.id} chuno`} checked={ticked.has(q.id)} onChange={e => tick([q.id], e.target.checked)} /></td><td>{q.question_number || "—"}</td>{COLUMNS.map(c => <td key={c} className={`${c === "id" ? "id-cell" : ""} ${c.endsWith("_hi") ? "hindi-cell" : ""}`}>{c === "correct_option" ? <span className="answer-tag">{q[c]}</span> : c === "created_at" ? (q[c] ? new Date(q[c]).toLocaleString() : "—") : <div className="cell-clamp" title={q[c]}>{q[c] || <span className="null">NULL</span>}</div>}</td>)}<td>{shownDiagram(q) || q.option_diagram ? <img className="thumb" src={shownDiagram(q) || q.option_diagram} alt="diagram" /> : <span className="null">—</span>}</td><td className="actions-cell"><button className="icon-btn" disabled={busy} onClick={() => setChecking([q.id])}>✨ Gemini</button><button className="icon-btn" onClick={() => setEditing({ ...q })}>Edit</button><button className="icon-btn danger" onClick={() => deleteQuestion(q.id)}><Trash2 size={15} /></button></td></tr>)}
+          {!filtered.length && <tr><td colSpan={COLUMNS.length + 4}><div className="empty-table"><Database size={25} /><b>No questions yet</b><span>Upload a PDF to populate this table.</span></div></td></tr>}
         </tbody></table></div>
       </section>}
 
@@ -473,6 +510,7 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       {sbStep === "choose" && sbMsg && <p className={sbMsg.ok ? "ok-note" : "bad-note"}>{sbMsg.text}</p>}
     </div></div>}
 
+    {checking && <GeminiCheck ids={checking} all={allQuestions} onFind={findByText} onRun={runCheck} onUndo={async id => { await undoSaved(id); await refresh(); }} onClose={() => { setChecking(null); setTicked(new Set()); }} />}
     {editing && <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && setEditing(null)}><div className="edit-modal">
       <div className="modal-head"><h3>Edit question #{editing.id}{editing.question_number ? ` · PDF Q${editing.question_number}` : ""}{editing.page ? ` · page ${editing.page}` : ""}</h3><button className="icon-btn" onClick={() => setEditing(null)}><X /></button></div>
       <DiagramTools row={editing} onPatch={patch => setEditing(e => ({ ...e, ...patch }))} {...diagramProps} />
@@ -591,6 +629,68 @@ function CropModal({ importId, page, title, onSave, onClose }) {
   </div></div>;
 }
 
+/* ===================== QUESTION BANK: GEMINI CHECK ===================== */
+const FIELD_NAMES = { question_text_en: "Question (English)", question_text_hi: "Question (Hindi)", solution_short_en: "Explanation (English)", solution_short_hi: "Explanation (Hindi)", exam_year: "Exam year", diagram: "Diagram", option_diagram: "Options ka diagram",
+  ...Object.fromEntries(["a", "b", "c", "d"].flatMap(k => [[`option_${k}_en`, `Option ${k.toUpperCase()} (English)`], [`option_${k}_hi`, `Option ${k.toUpperCase()} (Hindi)`]])) };
+// ids given (ticked rows / one row): those questions. No ids: the admin writes which questions and what is wrong,
+// Gemini finds them, then each one is corrected with its own part of the message.
+function GeminiCheck({ ids, all, onFind, onRun, onUndo, onClose }) {
+  const free = !ids.length;
+  const [items, setItems] = useState(() => ids.map(id => ({ id, instruction: "" })));
+  const [finding, setFinding] = useState(false);
+  const [say, setSay] = useState(null); // { bad, text }
+  const questions = items.map(it => all.find(q => q.id === it.id)).filter(Boolean);
+  const wish = new Map(items.map(it => [it.id, it.instruction]));
+  const [ask, setAsk] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [results, setResults] = useState({}); // id → { busy } | { error } | { changed, before, after, reasons } | { undone }
+  const set = (id, r) => setResults(v => ({ ...v, [id]: r }));
+  const done = questions.filter(q => results[q.id] && !results[q.id].busy).length;
+  async function run() {
+    setBusy(true); setResults({}); setSay(null);
+    try {
+      let list = items.map(it => ({ id: it.id, instruction: ask.trim() }));
+      if (free) {
+        setItems([]); setFinding(true);
+        const r = await onFind(ask.trim());
+        setFinding(false); setItems(r.items); list = r.items;
+        if (!list.length) return setSay({ bad: true, text: r.message || "Koi question nahi mila. PDF wala question number aur chapter likho." });
+        if (r.message) setSay({ bad: true, text: r.message });
+        if (list.length > 10 && !confirm(`${list.length} questions mile. Sabko check karke theek karein? Lagbhag ${list.length * 2} Gemini calls lagenge.`)) return setSay({ bad: false, text: `${list.length} questions mile, kuch badla nahi gaya.` });
+      }
+      await onRun(list, set);
+    } catch (e) { setSay({ bad: true, text: `Nahi hua: ${String(e.message).slice(0, 200)}` }); }
+    finally { setFinding(false); setBusy(false); }
+  }
+  async function undo(id) { await onUndo(id); set(id, { undone: true }); }
+  const show = (f, v) => (/diagram/.test(f) ? (v ? <img className="thumb" src={v} alt={FIELD_NAMES[f]} /> : "—") : v ? <MathText text={v} /> : "(khali)");
+  return <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !busy && onClose()}><div className="edit-modal check-modal">
+    <div className="modal-head"><h3>Gemini se check karo{free ? "" : ` · ${questions.length} question${questions.length > 1 ? "s" : ""}`}</h3><button className="icon-btn" aria-label="Band karo" disabled={busy} onClick={onClose}><X /></button></div>
+    <div className="review-ask">
+      <textarea autoFocus maxLength={free ? 3000 : 1000} value={ask} disabled={busy} onChange={e => setAsk(e.target.value)} placeholder={free ? "Likho kaunse questions mein kya galti hai. Jaise: Current Electricity ke Q5 aur Q12 ki Hindi galat hai, Q20 ka formula toota hai, theek karo · Electrostatics ke Q10 se Q15 check karo · jis question mein potentiometer hai uska explanation aasaan karo" : "Kya galti hai, Hindi / English / Hinglish mein likho. Jaise: Hindi ki spelling galat hai, PDF se theek karo · option C ka formula galat hai · explanation aasaan karo. Khali chhodo to Gemini poora question khud check karega."} />
+      <div><small>Answer nahi badlega (uske liye Edit). Har question = lagbhag 2 Gemini calls.</small><button className="primary-btn" disabled={busy || (free ? !ask.trim() : !questions.length)} onClick={run}>{finding ? <><span className="spinner" /> Questions dhoondh raha hai…</> : busy ? <><span className="spinner" /> {done}/{questions.length} ho gaye…</> : <><Sparkles size={14} /> Check karke theek karo</>}</button></div>
+    </div>
+    {say && <p className={`check-note ${say.bad ? "bad" : ""}`}><AlertCircle size={13} /> {say.text}</p>}
+    <div className="check-list">{questions.map(q => {
+      const r = results[q.id];
+      const fields = (r?.changed || []).filter(f => FIELD_NAMES[f]);
+      return <div className="check-item" key={q.id}>
+        <div className="check-head"><b>Q{q.question_number || q.id}</b><span>{q.chapter_name_en} · Answer {q.correct_option || "—"}</span>
+          {q.gemini_before && !r?.busy && <button className="icon-btn" disabled={busy} onClick={() => undo(q.id)}>Purana wapas lao</button>}</div>
+        <p className="review-q"><MathText text={q.question_text_en || q.question_text_hi} /></p>
+        {q.question_text_hi && q.question_text_en && <p className="review-q hi"><MathText text={q.question_text_hi} /></p>}
+        {free && wish.get(q.id) && <p className="check-note">Kaam: {wish.get(q.id)}</p>}
+        {r?.busy && <p className="check-note"><span className="spinner dark" /> Gemini check kar raha hai…</p>}
+        {r?.error && <p className="check-note bad"><AlertCircle size={13} /> Nahi hua: {r.error}</p>}
+        {r?.undone && <p className="check-note">Purana wapas aa gaya.</p>}
+        {r?.changed && <p className="check-note ok"><CheckCircle2 size={13} /> {fields.length ? `${fields.length} jagah badla:` : "Koi galti nahi mili, kuch nahi badla."}</p>}
+        {fields.map(f => <div className="check-diff" key={f}><b>{FIELD_NAMES[f]}</b><div className="old"><small>Pehle</small><div>{show(f, r.before[f])}</div></div><div className="new"><small>Ab</small><div>{show(f, r.after[f])}</div></div></div>)}
+        {(r?.reasons || []).map((x, i) => <p className="check-note bad" key={i}><AlertCircle size={13} /> {x}</p>)}
+      </div>;
+    })}</div>
+  </div></div>;
+}
+
 /* ============================ REVIEW CARD ============================ */
 function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) {
   const [data, setData] = useState(item.data);
@@ -625,8 +725,8 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
     </div>
     <div className="review-reasons">{(item.reasons || []).map((r, i) => <span key={i}><AlertCircle size={13} /> {r}</span>)}</div>
     {askOpen && <div className="review-ask">
-      <textarea autoFocus maxLength={1000} value={ask} disabled={fixing} onChange={e => setAsk(e.target.value)} placeholder="Likho kya theek karna hai. Jaise: option B ka formula galat hai, PDF se dekh kar theek karo · explanation aur aasaan karo · diagram dobara crop karo" />
-      <div><small>Answer PDF wala hi rahega.</small><button className="primary-btn" disabled={!ask.trim() || fixing || busy} onClick={fixWithPrompt}>{fixing ? <><span className="spinner" /> Theek ho raha hai…</> : <><Sparkles size={14} /> Is prompt se theek karo</>}</button></div>
+      <textarea autoFocus maxLength={1000} value={ask} disabled={fixing} onChange={e => setAsk(e.target.value)} placeholder="Hindi, English ya Hinglish mein likho kya theek karna hai. Jaise: option B ka formula galat hai, PDF se dekh kar theek karo · explanation aur aasaan karo · diagram dobara crop karo" />
+      <div><small>Answer PDF wala hi rahega. Explanation har baar nayi likhi jayegi.</small><button className="primary-btn" disabled={!ask.trim() || fixing || busy} onClick={fixWithPrompt}>{fixing ? <><span className="spinner" /> Theek ho raha hai…</> : <><Sparkles size={14} /> Is prompt se theek karo</>}</button></div>
     </div>}
 
     {editMode ? <div className="edit-grid review-edit">{SRC_FIELDS.map(f => <label key={f} className={f.startsWith("question") ? "span2" : ""}>{f}{(item.locked || []).includes(f) ? " · PDF mein chhapa" : ""}{f.startsWith("question") ? <textarea value={v(f)} onChange={e => setEdits({ ...edits, [f]: e.target.value })} /> : <input value={v(f)} onChange={e => setEdits({ ...edits, [f]: e.target.value })} />}</label>)}</div> : <>

@@ -46,9 +46,45 @@ function wrapBare(text) {
   return out + text.slice(last);
 }
 
+/* Lost backslashes. Gemini sometimes writes "\frac" in its JSON with ONE backslash. JSON then reads \f, \t, \b, \r, \n as
+ * control characters, so "\frac{eE\tau}{m}" arrives as "rac{eE au}{m}". Two repairs:
+ *   parseModelJson(raw) — doubles those backslashes BEFORE the JSON is read, so nothing is lost
+ *   repairLost(s)       — puts them back in text that was saved damaged earlier
+ */
+const T_CMD = "times|theta|tau|text[a-z]*|tan|tanh|to|top|triangle[a-z]*|tfrac|tilde|therefore";
+const N_CMD = "nabla|neq|nleq|ngeq|notin|nparallel|nrightarrow";
+const LOST = { b: /^[a-zA-Z]/, f: /^[a-zA-Z]/, r: /^[a-zA-Z]/, t: new RegExp(`^(?:${T_CMD.replace(/(^|\|)t/g, "$1")})(?![a-zA-Z])`), n: new RegExp(`^(?:${N_CMD.replace(/(^|\|)n/g, "$1")})(?![a-zA-Z])`) };
+
+export function parseModelJson(raw) {
+  const text = String(raw);
+  let inMath = false;
+  const safe = text.replace(/\\([\s\S])|"|(\$)/g, (m, c, dollar, at) => {
+    if (m === '"') { inMath = false; return m; }        // a string starts or ends
+    if (dollar) { inMath = !inMath; return m; }
+    const rest = text.slice(at + 2, at + 24);
+    if (c === "u") return /^[0-9a-fA-F]{4}/.test(rest) ? m : "\\\\u";
+    if (LOST[c]) return LOST[c].test(rest) || (c === "n" && inMath && /^(u|e|i)(?![a-zA-Z])/.test(rest)) ? `\\\\${c}` : m;
+    return /["\\/]/.test(c) ? m : `\\\\${c}`;           // "\s" of \sqrt etc. is not valid JSON at all
+  });
+  return JSON.parse(safe);
+}
+
+const inMathOnly = (s, fn) => (dollars(s) % 2 ? s : s.split(/(?<!\\)\$/).map((p, i) => (i % 2 ? fn(p) : p)).join("$"));
+export function repairLost(s) {
+  if (typeof s !== "string" || !s) return s;
+  const hadLost = /[\f\x08]/.test(s);
+  let t = s.replace(/\f *(?=[a-zA-Z])/g, "\\f").replace(/\x08 *(?=[a-zA-Z])/g, "\\b").replace(/\r(?=[a-zA-Z])/g, "\\r")
+    .replace(/\n(?=(abla|eq|leq|geq|otin)(?![a-zA-Z]))/g, "\\n")
+    .replace(/(?<![\\a-zA-Z])[ \t]?(heta|imes)(?![a-zA-Z])/g, " \\t$1")
+    .replace(/(?<!\\)\\\\(?=(frac|dfrac|sqrt|tau|times|theta|pi|rho|mu|lambda|omega|alpha|beta|Delta|vec|text|cdot|rightarrow)(?![a-zA-Z]))/g, "\\")
+    .replace(/(?<!\\)\\n(?![a-zA-Z])/g, "\n");           // a printed "\n" is a line break
+  const tabs = x => x.replace(/(^|[^\\a-zA-Z])au(?![a-zA-Z])/g, "$1\\tau").replace(/(^|[^\\a-zA-Z])ext(?=\{)/g, "$1\\text").replace(/(^|[^\\a-zA-Z])rac(?=\{)/g, "$1\\frac");
+  return hadLost ? tabs(t) : inMathOnly(t, tabs);
+}
+
 export function fixMath(s) {
   if (typeof s !== "string" || !s) return s;
-  let t = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, x) => `$${x.trim()}$`)
+  let t = repairLost(s).replace(/\$\$([\s\S]+?)\$\$/g, (_, x) => `$${x.trim()}$`)
     .replace(/\\\(([\s\S]+?)\\\)/g, (_, x) => `$${x.trim()}$`)
     .replace(/\\\[([\s\S]+?)\\\]/g, (_, x) => `$${x.trim()}$`);
   if (dollars(t) % 2) return t; // unbalanced: leave it, mathProblem() sends it to Review

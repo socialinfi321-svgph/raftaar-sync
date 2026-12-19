@@ -27,6 +27,15 @@ After all pages are done, the app goes through the questions in reading order (p
 - **Every question with a diagram goes to Review**, as does any question failing a check (no answer in the PDF,
   no explanation, missing text…).
 
+**Hindi.** Gemini gets a picture of each page, never the PDF: many PDFs look right but carry damaged hidden Hindi text
+("धा रा", "सुग्रासुग्राहि ता"), which Gemini copied. Hindi that still looks broken (`src/hindi.js`) goes to Review.
+For questions saved earlier, Question Bank shows **Tooti Hindi theek karo**: the Hindi is read again from the page
+pictures; English, answer and diagram stay. Questions already in Supabase then need "Add again".
+
+**Chapter names** are saved as the name only (`src/chapters.js`, no AI): "PHYSICS · 2. CURRENT ELECTRICITY" becomes
+"Current Electricity / विद्युत धारा". Number, subject, class and board are removed, and small spelling mistakes are fixed
+from a list of class 10 and 12 chapters. To change a name or add one, edit the list at the top of that file.
+
 ## Review page
 
 - **Gemini se theek karo** (one question) / **Sab Gemini se theek karo** (all): Gemini reads that question again
@@ -111,7 +120,16 @@ The same repo feeds two Vercel projects: `raftaar-sync` (root folder) and `learn
 
 - `api/` holds the server functions. Each one except login/status needs the session cookie (HttpOnly, 7 days).
 - Questions live in the browser (IndexedDB) **per site**: those on `localhost:5173` are not visible online, nor on another device.
-- Vercel refuses requests over 4.5 MB, so a heavier PDF page is sent to Gemini as a picture instead of PDF.
+- Vercel refuses requests over 4.5 MB; pages go as pictures (about 0.5 MB each), so this is not a problem.
+
+## Question Bank: Gemini se check karo
+
+Type which questions are wrong and how ("Current Electricity ke Q5 aur Q12 ki Hindi galat hai, Q20 ka formula toota hai").
+One Gemini call finds them, then each is corrected with its own part of the message (more than 10: it asks first). Or tick
+questions / press ✨ Gemini on one row and type what is wrong; empty = a full check. Gemini compares
+the question with the picture of its PDF page and corrects it in the local database. Old and new text are shown side by
+side, and "Purana wapas lao" undoes the last fix. The answer never changes; use Edit for that. Questions already in
+Supabase then need "Add again".
 
 ## Print / Download PDF
 The print page uses zero page margin, so Chrome prints no "localhost:5173" or date. If you still see them, turn off

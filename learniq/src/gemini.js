@@ -6,6 +6,8 @@
  * model for everyone (Gemini's retryDelay, else a growing backoff). Daily quota used up, no connection or a bad key
  * stop the whole run with a FatalError (the run is saved and can be resumed).
  */
+import { parseModelJson } from "./math.js";
+
 const GEMINI = "/api/gemini/v1beta";
 // Online (Vercel, behind the login) the server function takes the model as ?model=… ; set once from /api/status.
 let online = false;
@@ -147,7 +149,7 @@ export async function callGemini({ key, model, parts, schema, thinking = "low", 
     const data = JSON.parse(raw);
     const cand = data.candidates?.[0];
     const text = cand?.content?.parts?.filter(p => !p.thought).map(p => p.text || "").join("") || "";
-    try { return JSON.parse(text); }
+    try { return parseModelJson(text); } // keeps the backslashes of \frac, \tau … (see math.js)
     catch {
       if (attempt < 2 && cand?.finishReason !== "MAX_TOKENS") { await sleep(1500); continue; }
       const err = new Error(`JSON parse failed (finishReason: ${cand?.finishReason || data.promptFeedback?.blockReason || "unknown"})`);
