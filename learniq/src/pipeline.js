@@ -13,7 +13,7 @@
  *     missing-number checks and answer-key matching are done PER CHAPTER
  *   - the answer printed in the PDF is ALWAYS the answer. Gemini only writes the explanation (English + Hindi).
  *     If the blind solver's answer differs from the PDF, the question is solved again WITH the PDF answer given,
- *     and that explanation is used. The answer is never changed.
+ *     and that explanation is used. The answer is never changed, but the question goes to Review with both answers.
  *   - every question with a diagram goes to Review, as does any question failing a code check.
  *   - second check (meta.proof, on by default): ONE call per 10 questions compares them with the page picture again and
  *     returns small corrections {index, field, wrong, right}. applyCorrection() changes only that piece of text. A changed
@@ -290,6 +290,17 @@ export function codeChecks(q) {
 }
 
 export const NEEDS_DIAGRAM = "Diagram lagana baaki hai"; // JSON import: the question needs a figure that was not in the file
+const answerDiffers = (key, solver) => `PDF ka answer ${key}, Gemini ka ${solver} - check karo`;
+// Why a held question must not go through "Sab approve karo" ("" = it may). item = a pending_questions row as saved now.
+export function bulkStop(item) {
+  const has = re => (item.reasons || []).some(r => re.test(r)), key = item.printed_answer;
+  if (!key) return "answer nahi hai";
+  if ((item.solver_answer && item.solver_answer !== key) || has(/ka answer [A-D], Gemini ka [A-D]/)) return "Gemini ka answer alag hai";
+  if (has(/pehle se local database mein hai|do baar hai/)) return "duplicate hai";
+  if (has(/Jaanch mein shak|do alag answer/)) return "answer par shak hai";
+  if (has(/^(Diagram lagana baaki hai|Diagram ki image kharab hai)$/) && !item.data?.diagram && !item.data?.option_diagram) return "diagram lagana baaki hai";
+  return "";
+}
 export const BAD_IMAGE = "Diagram ki image kharab hai";
 export const noFigureYet = r => r === NEEDS_DIAGRAM || r === BAD_IMAGE; // a reason that ends when a figure is added
 export const DIAGRAM_REASON = "Diagram wala question — diagram aur text check karke approve karo";
@@ -647,6 +658,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     const issues = [...codeChecks(q), ...(q.proof || [])];
     if (q.contFail) issues.push(q.contFail);
     if (q.printed_answer && fromTable && q.printed_answer !== fromTable) issues.push(`PDF mein do alag answer: question ke saath ${q.printed_answer}, answer key mein ${fromTable}`);
+    if (key && q.ai && q.ai.answer !== key) issues.push(answerDiffers(key, q.ai.answer));
     issues.push(...answerChecks(q, key, s));
     q.key = key; q.issues = issues;
   }
@@ -690,7 +702,7 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     if (held.length) await db.pending_questions.bulkAdd(held.map(q => ({
       import_id: importId, seq: q.seq, file_name: file.name, created_at: now, question_number: q.question_number || "",
       data: toRow(q, importId), locked: lockedFor(q.printed_lang),
-      printed_answer: q.key || "",
+      printed_answer: q.key || "", solver_answer: q.ai?.answer || "", // solver_answer = Gemini's own, without seeing the key
       ai_answer: q.solution_short_en || q.solution_short_hi ? q.key : q.ai?.answer || "",
       ai_reason: q.solution_short_en || q.solution_short_hi ? [q.solution_short_en, q.solution_short_hi].filter(Boolean).join(" · ") : q.ai ? [q.ai.solution_en, q.ai.solution_hi].filter(Boolean).join(" · ") : "",
       reasons: q.issues, changes: [], translated: true
@@ -746,6 +758,8 @@ export async function fixPending({ itemId, key, model = DEFAULT_MODEL, instructi
   const item = await db.pending_questions.get(itemId);
   if (!item) throw new Error("Ye question ab Review mein nahi hai.");
   const { data, reasons, answer, sol, explanationChanged } = await rework({ item, key, model, instruction });
+  // the answer was only found now: compare it with what Gemini chose before
+  if (!item.printed_answer && answer && item.solver_answer && item.solver_answer !== answer) reasons.push(answerDiffers(answer, item.solver_answer));
   await db.pending_questions.update(itemId, {
     data, reasons, printed_answer: answer || "", locked: lockedFor(data.printed_lang),
     ai_answer: sol ? answer : item.ai_answer || "", ai_reason: sol ? [data.solution_short_en, data.solution_short_hi].filter(Boolean).join(" · ") : item.ai_reason || "",
@@ -959,7 +973,7 @@ async function rework({ item, key, model, instruction, saved = false }) {
   SRC_FIELDS.forEach(f => { fixed[f] = fixWords(fixed[f], words); });
   if (sol) { sol.solution_en = fixWords(fixMath(sol.solution_en), words); sol.solution_hi = fixWords(fixMath(sol.solution_hi), words); }
   const reasons = [...codeChecks(fixed), ...answerChecks(fixed, answer, sol), ...notes,
-    ...(item.reasons || []).filter(r => /do alag answer|^Jaanch mein shak|^JSON ka answer|^Answer check nahi hua|pehle se local database|JSON file mein do baar/.test(r) || (noFigureYet(r) && !(fixed.diagram || fixed.option_diagram)))]; // a conflict inside the PDF stays for you to decide
+    ...(item.reasons || []).filter(r => /do alag answer|^Jaanch mein shak|^(JSON|PDF) ka answer|^Gemini ka answer|^Answer check nahi hua|pehle se local database|do baar hai/.test(r) || (noFigureYet(r) && !(fixed.diagram || fixed.option_diagram)))]; // a conflict inside the PDF stays for you to decide
   const data = { ...d };
   [...TEXT_FIELDS, "exam_year", "correct_option", "printed_lang", "diagram", "option_diagram"].forEach(f => { data[f] = fixed[f] ?? data[f]; });
   if (data.diagram !== d.diagram) { data.diagram_svg = ""; data.diagram_spec = ""; }

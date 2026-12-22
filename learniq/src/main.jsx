@@ -4,7 +4,7 @@ import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Cl
 import { db, COLUMNS, sortQuestions } from "./db.js";
 import { sleep, configureLimiter, runPool, clearStop, setOnline } from "./gemini.js";
 import { openPdf } from "./pdf.js";
-import { runPipeline, approvePending, fixPending, fixSavedMany, countCalls, MAX_ASK, findQuestions, undoSaved, fixHindi, repairSaved, listRuns, discardRun, fixRepeats, SRC_FIELDS, nameOptionFigures, noFigureYet, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
+import { runPipeline, approvePending, fixPending, fixSavedMany, countCalls, MAX_ASK, findQuestions, undoSaved, fixHindi, repairSaved, listRuns, discardRun, fixRepeats, SRC_FIELDS, nameOptionFigures, noFigureYet, bulkStop, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
 import { sendToSupabase, checkSupabase, groupsToConfirm, sentGroups, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
 import { readJson, prepareJson, saveJson } from "./json-import.js";
 import { makeCleanDiagram, svgUrl, shownDiagram, imageToDataUrl } from "./diagram.js";
@@ -179,13 +179,14 @@ function App() {
   // all held questions with an answer → Question Bank (then "Supabase mein bhejo" sends them to the real database)
   async function approveAllReview() {
     const held = await db.pending_questions.bulkGet(pending.map(p => p.id)); // as saved now, with figures added since
-    const lacksFigure = p => (p.reasons || []).some(noFigureYet) && !p.data.diagram && !p.data.option_diagram;
-    const ready = held.filter(p => p && (p.printed_answer || p.ai_answer) && !lacksFigure(p)), skip = pending.length - ready.length;
-    if (!ready.length) return flash("Kisi question ka answer nahi hai ya diagram lagana baaki hai.");
-    if (!confirm(`${ready.length} questions Question Bank mein daal dein?${skip ? `\n${skip} (bina answer ya bina diagram wale) Review mein hi rahenge.` : ""}\nDiagram wale bhi jayenge — unke diagram dekh liye hain na?`)) return;
+    const ready = [], skipped = new Map(); // why → how many
+    held.filter(Boolean).forEach(p => { const why = bulkStop(p); if (why) skipped.set(why, (skipped.get(why) || 0) + 1); else ready.push(p); });
+    const left = [...skipped.values()].reduce((a, b) => a + b, 0), list = [...skipped].map(([why, n]) => `• ${n}: ${why}`).join("\n");
+    if (!ready.length) return alert(`Koi question ek saath approve nahi ho sakta. ${left} questions ko ek-ek karke dekho:\n${list}`);
+    if (!confirm(`${ready.length} questions Question Bank mein daal dein?${left ? `\n\n${left} Review mein hi rahenge, inhe ek-ek karke approve karo:\n${list}` : ""}\n\nDiagram wale bhi jayenge — unke diagram dekh liye hain na?`)) return;
     setReviewBusy("Approve ho rahe hain…");
     let n = 0;
-    try { for (const it of ready) { await approvePending({ item: it, answer: it.printed_answer || it.ai_answer }); n++; } }
+    try { for (const it of ready) { await approvePending({ item: it, answer: it.printed_answer }); n++; } }
     catch (e) { flash(`Approve beech mein ruka: ${String(e.message).slice(0, 160)}`); }
     setReviewBusy(""); await refresh();
     if (n) flash(`${n} questions Question Bank mein aa gaye. Asli database ke liye "Supabase mein bhejo" dabao.`);
@@ -392,7 +393,7 @@ h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:
       <header className="topbar"><button className="hamburger" onClick={() => setMenuOpen(true)}><Menu /></button><div><div className="crumb">LEARNIQ <span>/</span> {nav.find(n => n.id === page)?.label.toUpperCase()}</div><h1>{titles[page]}</h1></div><div className="top-right"><span className="model-chip"><Zap size={14} /> {modelName}</span><div className="avatar">L</div></div></header>
 
       {page === "upload" && <section className="content">
-        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call solve (sirf explanation ke liye), phir doosri jaanch mein sab kuch PDF ki photo se dobara milaya jata hai. Answer hamesha PDF wala rehta hai; Gemini ka answer alag aaye to PDF answer ke saath dobara solve hota hai. Explanation English + Hindi dono mein. Diagram wale questions Review mein.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
+        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call solve (sirf explanation ke liye), phir doosri jaanch mein sab kuch PDF ki photo se dobara milaya jata hai. Answer hamesha PDF wala rehta hai; Gemini ka answer alag aaye to explanation PDF answer ke hisaab se banti hai aur question Review mein jata hai. Explanation English + Hindi dono mein. Diagram wale questions Review mein.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
         <div className="stats"><div className="stat-card"><span>Questions saved</span><b>{allQuestions.length}</b><small>In this browser</small></div><div className="stat-card"><span>Review mein</span><b>{pending.length}</b><small>Admin ka faisla chahiye</small></div><div className="stat-card"><span>Chapters</span><b>{chapters.length}</b><small>In question bank</small></div></div>
         <div className="panel upload-panel">
           <div className="panel-head"><div><h3>New PDF import</h3><p>Chapter PDF ki headings se khud aata hai. Neeche wala chapter sirf tab lagega jab PDF mein heading na ho.</p></div><span className="step">01 / IMPORT</span></div>
@@ -859,7 +860,7 @@ function WordCheck({ all, words, refresh, onClose }) {
 /* ============================ REVIEW CARD ============================ */
 function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) {
   const [data, setData] = useState(item.data);
-  const [answer, setAnswer] = useState(item.printed_answer || item.ai_answer || "");
+  const [answer, setAnswer] = useState(item.printed_answer || "");
   const [editMode, setEditMode] = useState(false);
   const [edits, setEdits] = useState({});
   const [busy, setBusy] = useState(false);
@@ -911,7 +912,7 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
         <span className="review-otext"><MathText text={en} />{en && hi && en !== hi ? <><br /><span className="hi"><MathText text={hi} /></span></> : !en ? <span className="hi"><MathText text={hi} /></span> : null}</span>
         <span className="review-tags">
           {item.printed_answer === k && <em className="tag-pdf">{/\.json$/i.test(item.file_name || "") ? "JSON" : "PDF"}</em>}
-          {item.ai_answer === k && <em className="tag-ai">Solver</em>}
+          {item.solver_answer === k && <em className="tag-ai">Solver</em>}
         </span>
       </button>;
     })}</div>

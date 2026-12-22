@@ -120,7 +120,7 @@ export async function saveJson({ prepared, fileName, check, key, model, log = ()
     if (saved.length) await db.questions.bulkAdd(saved.map(({ row }) => ({ ...row, import_id })));
     if (held.length) await db.pending_questions.bulkAdd(held.map(({ row, reasons, ai, ans }) => {
       const other = ai && ans && ai.answer !== ans; // show why Gemini chose another option
-      return { import_id, seq: row.seq, file_name: fileName, created_at: now, question_number: row.question_number, data: { ...row, import_id }, locked: lockedFor(row.printed_lang), printed_answer: ans,
+      return { import_id, seq: row.seq, file_name: fileName, created_at: now, question_number: row.question_number, data: { ...row, import_id }, locked: lockedFor(row.printed_lang), printed_answer: ans, solver_answer: ai?.answer || "",
         ai_answer: ans ? ai?.answer || "" : "", // no answer in the file: Gemini's is only named in the reasons, never chosen for you
         ai_reason: (other ? [ai.solution_en, ai.solution_hi] : [row.solution_short_en, row.solution_short_hi]).filter(Boolean).join(" · "), reasons, changes: [], translated: true };
     }));
