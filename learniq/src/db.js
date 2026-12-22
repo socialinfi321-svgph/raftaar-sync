@@ -31,6 +31,9 @@ db.version(6).stores({
   runs: "++id, status, updated_at"
 });
 
+// word_fixes = the admin's word list: wrong → right ("" = the word is fine). Kept when questions are deleted.
+db.version(7).stores({ word_fixes: "&wrong" });
+
 // Exactly the columns of public.questions. Rows also carry local-only fields:
 // import_id (which PDF), seq (position in that PDF), question_number (printed number), diagram (image data URL).
 export const COLUMNS = ["id","subject","chapter_name_en","chapter_name_hi","question_text_en","question_text_hi","option_a_en","option_a_hi","option_b_en","option_b_hi","option_c_en","option_c_hi","option_d_en","option_d_hi","correct_option","solution_short_en","solution_short_hi","exam_year","created_at"];

@@ -6,7 +6,8 @@
  *                   (no $ around it) gets its $ signs. Text with an odd number of $ is left as it is.
  *   splitMath(s)  — [{ math: false, text }, { math: true, text: "\frac{3\pi}{2}" }, …]
  *   mathProblem(s)— "" if every formula is fine, else the reason (odd $, or LaTeX KaTeX cannot read)
- *   mathHtml(s)   — safe HTML: text escaped, formulas as MathML (for print; needs no CSS or fonts)
+ *   mathHtml(s)   — safe HTML: text escaped, formulas drawn by KaTeX (for print; the page needs KaTeX's CSS and fonts).
+ *                   Not MathML: without a math font the browser does not stretch it, so \overline{A+B} became a short dash
  */
 import katex from "katex";
 
@@ -116,4 +117,4 @@ export function mathProblem(s) {
 
 const esc = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 export const renderTex = (tex, output = "htmlAndMathml") => katex.renderToString(tex, { throwOnError: false, strict: "ignore", output });
-export const mathHtml = s => splitMath(s).map(p => (p.math ? renderTex(p.text, "mathml") : esc(p.text))).join("");
+export const mathHtml = s => splitMath(s).map(p => (p.math ? renderTex(p.text, "html") : esc(p.text))).join("");

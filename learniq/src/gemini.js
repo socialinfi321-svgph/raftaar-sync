@@ -120,17 +120,17 @@ export async function runPool(items, limit, fn) {
 }
 
 /* --------------------------- thinking per model --------------------------- */
-// level "off" = as little thinking as the model allows, "low" = a small budget. Thinking is kept low on purpose.
+// "off" = as little as the model allows, "low" = a small budget, "high" = for the second check, which must compare word by word
 export function thinkingFor(model, level = "low") {
   const m = String(model).toLowerCase();
-  if (/gemini-3/.test(m)) return { thinkingLevel: "low" };                                   // Gemini 3: levels, not budgets
-  if (/2\.5/.test(m)) return { thinkingBudget: level === "off" ? (/pro/.test(m) ? 128 : 0) : 1024 }; // 2.5 Pro cannot go to 0
+  if (/gemini-3/.test(m)) return { thinkingLevel: level === "high" ? "high" : "low" };                                   // Gemini 3: levels, not budgets
+  if (/2\.5/.test(m)) return { thinkingBudget: level === "off" ? (/pro/.test(m) ? 128 : 0) : level === "high" ? 4096 : 1024 }; // 2.5 Pro cannot go to 0
   return null;                                                                              // 2.0 / older: no thinking
 }
 
 /**
  * One Gemini call that must return JSON matching `schema`.
- * key: only when the server has no GEMINI_API_KEY. thinking: "off" | "low".
+ * key: only when the server has no GEMINI_API_KEY. thinking: "off" | "low" | "high".
  */
 export async function callGemini({ key, model, parts, schema, thinking = "low", temperature = 0.1 }) {
   let useThinking = true;

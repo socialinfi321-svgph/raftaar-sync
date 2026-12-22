@@ -1,15 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles } from "lucide-react";
+import { Database, ClipboardList, CloudUpload, UploadCloud, FileText, Search, Clock3, CheckCircle2, AlertCircle, Trash2, ArrowLeft, BookOpen, Zap, KeyRound, X, Menu, Download, Trophy, XCircle, Circle, ShieldCheck, Pencil, Crop, Sparkles, SpellCheck, FileJson, ImagePlus } from "lucide-react";
 import { db, COLUMNS, sortQuestions } from "./db.js";
 import { sleep, configureLimiter, runPool, clearStop, setOnline } from "./gemini.js";
 import { openPdf } from "./pdf.js";
-import { runPipeline, approvePending, fixPending, fixSaved, findQuestions, undoSaved, fixHindi, repairSaved, listRuns, discardRun, fixRepeats, SRC_FIELDS, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
+import { runPipeline, approvePending, fixPending, fixSavedMany, countCalls, MAX_ASK, findQuestions, undoSaved, fixHindi, repairSaved, listRuns, discardRun, fixRepeats, SRC_FIELDS, nameOptionFigures, noFigureYet, DEFAULT_MODEL, RETIRED_MODELS } from "./pipeline.js";
 import { sendToSupabase, checkSupabase, groupsToConfirm, sentGroups, confirmProblems, applyConfirmed, TARGETS, CLASSES, tableOf } from "./supabase-sync.js";
-import { makeCleanDiagram, svgUrl, shownDiagram } from "./diagram.js";
+import { readJson, prepareJson, saveJson } from "./json-import.js";
+import { makeCleanDiagram, svgUrl, shownDiagram, imageToDataUrl } from "./diagram.js";
 import { brokenHindiRow } from "./hindi.js";
+import { allWords, listWords, addWord, markFine, removeWord, compile, wordPatch, applyWords, undoWords, suspects } from "./words.js";
 import { splitMath, renderTex, mathHtml } from "./math.js";
 import "katex/dist/katex.min.css";
+import katexCss from "katex/dist/katex.min.css?inline"; // the same, for the print page
 import "./style.css";
 
 // Text with formulas in $…$: text stays text, each formula is drawn by KaTeX (like the book).
@@ -43,12 +46,14 @@ function App() {
   const [model, setModel] = useState(savedModel);
   const [rpm, setRpm] = useState(() => Number(localStorage.getItem("learniq_rpm")) || 10);
   const [parallel, setParallel] = useState(() => Number(localStorage.getItem("learniq_parallel")) || 4);
+  const [proof, setProof] = useState(() => localStorage.getItem("learniq_proof") !== "0"); // second check against the PDF
   const [showKey, setShowKey] = useState(false);
   const [subject, setSubject] = useState("");
   const [chapterEn, setChapterEn] = useState("");
   const [chapterHi, setChapterHi] = useState("");
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [jsonBusy, setJsonBusy] = useState(false); // a JSON import is being checked / saved
   const [progress, setProgress] = useState({ done: 0, total: 0, label: "" });
   const [logs, setLogs] = useState([]);
   const [report, setReport] = useState(null);
@@ -56,6 +61,8 @@ function App() {
   const [pending, setPending] = useState([]);
   const [imports, setImports] = useState([]);
   const [runs, setRuns] = useState([]);
+  const [words, setWords] = useState([]); // the admin's word list (words.js)
+  const [wordsOpen, setWordsOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [chapterFilter, setChapterFilter] = useState("");
   const [notice, setNotice] = useState("");
@@ -70,20 +77,21 @@ function App() {
   const refresh = async () => {
     setAllQuestions(sortQuestions(await db.questions.toArray()));
     setPending((await db.pending_questions.toArray()).sort((a, b) => a.import_id - b.import_id || a.seq - b.seq));
-    setImports((await db.imports.toArray()).map(({ file_blob, ...im }) => im));
+    setImports((await db.imports.toArray()).map(({ file_blob, ...im }) => ({ ...im, has_pdf: !!file_blob })));
     setRuns(await listRuns());
+    setWords(await listWords());
   };
   useEffect(() => { repairSaved({ chapters: !localStorage.getItem("learniq_chapters_clean") }).then(n => { localStorage.setItem("learniq_chapters_clean", "1"); if (n) flash(`${n} questions mein chapter ka naam / formula / saal theek kiya. Jo Supabase mein ja chuke hain unhe "Add again" se bhejo.`); }).catch(e => console.warn("repair", e)).finally(refresh); }, []);
   useEffect(() => { fetch("/api/status").then(r => r.ok ? r.json() : Promise.reject()).then(setServer).catch(() => setServer({ offline: true })); }, []);
   useEffect(() => { localStorage.setItem("learniq_gemini_key", apiKey); }, [apiKey]);
   useEffect(() => { localStorage.setItem("learniq_model", model); }, [model]);
-  useEffect(() => { localStorage.setItem("learniq_rpm", String(rpm)); localStorage.setItem("learniq_parallel", String(parallel)); }, [rpm, parallel]);
+  useEffect(() => { localStorage.setItem("learniq_rpm", String(rpm)); localStorage.setItem("learniq_parallel", String(parallel)); localStorage.setItem("learniq_proof", proof ? "1" : "0"); }, [rpm, parallel, proof]);
   useEffect(() => {
-    if (!busy) return;
+    if (!busy && !jsonBusy) return;
     const h = e => { e.preventDefault(); e.returnValue = ""; };
     window.addEventListener("beforeunload", h);
     return () => window.removeEventListener("beforeunload", h);
-  }, [busy]);
+  }, [busy, jsonBusy]);
   const geminiKey = server?.gemini ? "" : apiKey.trim(); // a key typed here is used only when .env has none
   const modelName = model.trim() || DEFAULT_MODEL;
 
@@ -110,7 +118,7 @@ function App() {
     try {
       const r = await runPipeline({
         file: resumeId ? null : file, runId: resumeId, key: geminiKey, model: modelName,
-        meta: { subject, chapterEn: chapterEn.trim(), chapterHi: chapterHi.trim() }, log: addLog, progress: setProgress
+        meta: { subject, chapterEn: chapterEn.trim(), chapterHi: chapterHi.trim(), proof }, log: addLog, progress: setProgress
       });
       setReport(r);
       setProgress({ done: 1, total: 1, label: `Done · ${r.summary.saved} save · ${r.summary.held} Review mein · ${fmtTime(r.seconds)} · ${r.apiCalls} API calls` });
@@ -170,9 +178,11 @@ function App() {
   }
   // all held questions with an answer → Question Bank (then "Supabase mein bhejo" sends them to the real database)
   async function approveAllReview() {
-    const ready = pending.filter(p => p.printed_answer || p.ai_answer), skip = pending.length - ready.length;
-    if (!ready.length) return flash("Kisi question ka answer nahi hai — pehle answer chuno.");
-    if (!confirm(`${ready.length} questions Question Bank mein daal dein?${skip ? `\n${skip} bina answer wale Review mein hi rahenge.` : ""}\nDiagram wale bhi jayenge — unke diagram dekh liye hain na?`)) return;
+    const held = await db.pending_questions.bulkGet(pending.map(p => p.id)); // as saved now, with figures added since
+    const lacksFigure = p => (p.reasons || []).some(noFigureYet) && !p.data.diagram && !p.data.option_diagram;
+    const ready = held.filter(p => p && (p.printed_answer || p.ai_answer) && !lacksFigure(p)), skip = pending.length - ready.length;
+    if (!ready.length) return flash("Kisi question ka answer nahi hai ya diagram lagana baaki hai.");
+    if (!confirm(`${ready.length} questions Question Bank mein daal dein?${skip ? `\n${skip} (bina answer ya bina diagram wale) Review mein hi rahenge.` : ""}\nDiagram wale bhi jayenge — unke diagram dekh liye hain na?`)) return;
     setReviewBusy("Approve ho rahe hain…");
     let n = 0;
     try { for (const it of ready) { await approvePending({ item: it, answer: it.printed_answer || it.ai_answer }); n++; } }
@@ -180,6 +190,8 @@ function App() {
     setReviewBusy(""); await refresh();
     if (n) flash(`${n} questions Question Bank mein aa gaye. Asli database ke liye "Supabase mein bhejo" dabao.`);
   }
+  // Question Bank: questions that contain a word from the admin's wrong-word list
+  const wordHits = useMemo(() => { const rules = compile(allWords(words)); return rules.length ? allQuestions.filter(q => Object.keys(wordPatch(q, rules)).length).length : 0; }, [allQuestions, words]);
   // Question Bank: broken Hindi ("धा रा") is read again from pictures of the PDF pages
   const brokenCount = useMemo(() => allQuestions.filter(brokenHindiRow).length, [allQuestions]);
   const [hindiBusy, setHindiBusy] = useState("");
@@ -199,22 +211,12 @@ function App() {
   const [checking, setChecking] = useState(null); // ids in the open window; [] = Gemini finds the questions from the message
   const tick = (ids, on) => setTicked(s => { const n = new Set(s); ids.forEach(id => (on ? n.add(id) : n.delete(id))); return n; });
   const tickedIds = allQuestions.filter(q => ticked.has(q.id)).map(q => q.id);
-  async function findByText(text) {
-    if (!busy) clearStop();
-    configureLimiter({ rpm, maxInFlight: parallel });
-    return findQuestions({ text, key: geminiKey, model: modelName });
-  }
-  async function runCheck(items, onOne) { // items: [{ id, instruction }]
-    if (!busy) clearStop();
-    configureLimiter({ rpm, maxInFlight: parallel });
-    try {
-      await runPool(items, 2, async ({ id, instruction }) => {
-        onOne(id, { busy: true });
-        try { onOne(id, await fixSaved({ id, key: geminiKey, model: modelName, instruction })); }
-        catch (e) { onOne(id, { error: String(e.message).slice(0, 200) }); if (e.fatal) throw e; }
-      });
-    } catch (e) { flash(`Ruk gaya: ${String(e.message).slice(0, 160)}`); }
-    await refresh();
+  const [chat, setChat] = useState([]); // [{ role: "admin" | "gemini", text, items, results, bad, busy }], kept while the page is open
+  function readyGemini() { if (!busy) clearStop(); configureLimiter({ rpm, maxInFlight: parallel }); }
+  async function findByText(q) { readyGemini(); return findQuestions({ ...q, key: geminiKey, model: modelName }); }
+  async function runCheck(q) { // { items: [{ id, instruction }], text, history, onOne }
+    readyGemini();
+    try { await fixSavedMany({ ...q, key: geminiKey, model: modelName }); } finally { await refresh(); }
   }
   async function reject(item) {
     if (!confirm(`Q${item.question_number} ko hata dein? Yeh question bank mein nahi jayega.`)) return;
@@ -263,6 +265,7 @@ function App() {
     const heading = esc(title || (names.length === 1 ? `${first.chapter_name_en}${lang !== "en" && first.chapter_name_hi ? " / " + first.chapter_name_hi : ""}` : src ? src.label.split(" · ")[0].replace(/\.pdf$/i, "") : "Question Bank"));
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${heading}</title>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap" rel="stylesheet">
+<style>${katexCss}</style>
 <style>
 @page{size:A4;margin:0}
 body{font-family:'Noto Sans','Noto Sans Devanagari',sans-serif;color:#111;font-size:11.5pt;margin:0;padding:0 12mm}
@@ -270,7 +273,7 @@ body{font-family:'Noto Sans','Noto Sans Devanagari',sans-serif;color:#111;font-s
 h1{font-size:17pt;margin:0 0 2px;text-align:center}.sub{text-align:center;color:#555;font-size:9.5pt;margin-bottom:14px;padding-bottom:10px;border-bottom:2px solid #111}
 .q{break-inside:avoid;padding:9px 0 10px;border-bottom:1px solid #ddd}
 .qh{display:flex;gap:8px;align-items:center;margin-bottom:3px}.n{font-weight:700}.yr{font-size:8.5pt;color:#8a5d06;background:#fff6dc;border:1px solid #f0dfa6;border-radius:3px;padding:0 5px}
-math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'Noto Sans Devanagari',sans-serif;font-weight:600;margin-top:2px}
+.katex{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'Noto Sans Devanagari',sans-serif;font-weight:600;margin-top:2px}
 .qt.en+.qt.hi{font-weight:500;color:#333}
 .dg{display:block;max-width:60%;max-height:220px;margin:8px 0 4px;border:1px solid #eee}
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:3px 18px;margin-top:6px}.opt{line-height:1.45}.opt b{font-weight:600}.opt.ok{color:#11733d;font-weight:600}.sep{color:#999}
@@ -284,6 +287,8 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
     (async () => {
       const link = doc.querySelector("link[rel=stylesheet]");
       if (link && !link.sheet) await Promise.race([new Promise(r => { link.onload = link.onerror = r; }), sleep(4000)]);
+      // formula fonts first: with a fallback font the lines and signs would sit wrong
+      try { await Promise.race([Promise.all([...doc.fonts].filter(f => /KaTeX/.test(f.family)).map(f => f.load().catch(() => {}))), sleep(6000)]); } catch {}
       try { await Promise.race([doc.fonts.ready, sleep(4000)]); } catch {}
       await Promise.all([...doc.images].map(im => im.decode?.().catch(() => {})));
       await sleep(200);
@@ -373,7 +378,7 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
     { id: "test", label: "Test", icon: ClipboardList }
   ];
   const titles = { upload: "PDF extraction", review: "Admin review", database: "Question bank", test: "Practice test" };
-  const diagramProps = { geminiKey, model: modelName, flash };
+  const diagramProps = { geminiKey, model: modelName, flash, withPdf: new Set(imports.filter(im => im.has_pdf).map(im => im.id)) };
   if (test) return <TestScreen test={test} setTest={setTest} />;
 
   return <div className="app-shell">
@@ -387,7 +392,7 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       <header className="topbar"><button className="hamburger" onClick={() => setMenuOpen(true)}><Menu /></button><div><div className="crumb">LEARNIQ <span>/</span> {nav.find(n => n.id === page)?.label.toUpperCase()}</div><h1>{titles[page]}</h1></div><div className="top-right"><span className="model-chip"><Zap size={14} /> {modelName}</span><div className="avatar">L</div></div></header>
 
       {page === "upload" && <section className="content">
-        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call solve (sirf explanation ke liye). Answer hamesha PDF wala rehta hai; Gemini ka answer alag aaye to PDF answer ke saath dobara solve hota hai. Explanation English + Hindi dono mein. Diagram wale questions Review mein.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
+        <div className="intro"><div><div className="eyebrow">EXTRACTION WORKSPACE</div><h2>Turn a question PDF into your question bank.</h2><p>Har page: 1 call extract (English + Hindi PDF se jaisi chhapi hai, koi AI translation nahi), 1 call solve (sirf explanation ke liye), phir doosri jaanch mein sab kuch PDF ki photo se dobara milaya jata hai. Answer hamesha PDF wala rehta hai; Gemini ka answer alag aaye to PDF answer ke saath dobara solve hota hai. Explanation English + Hindi dono mein. Diagram wale questions Review mein.</p></div><div className="intro-art"><FileText size={34} /><span>PDF</span></div></div>
         <div className="stats"><div className="stat-card"><span>Questions saved</span><b>{allQuestions.length}</b><small>In this browser</small></div><div className="stat-card"><span>Review mein</span><b>{pending.length}</b><small>Admin ka faisla chahiye</small></div><div className="stat-card"><span>Chapters</span><b>{chapters.length}</b><small>In question bank</small></div></div>
         <div className="panel upload-panel">
           <div className="panel-head"><div><h3>New PDF import</h3><p>Chapter PDF ki headings se khud aata hai. Neeche wala chapter sirf tab lagega jab PDF mein heading na ho.</p></div><span className="step">01 / IMPORT</span></div>
@@ -398,21 +403,26 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
             <label>Chapter · Hindi<input value={chapterHi} onChange={e => setChapterHi(e.target.value)} placeholder="Khali = English wala" /></label>
             <label>Requests / minute<input type="number" min="1" max="1000" value={rpm} onChange={e => setRpm(Math.max(1, Number(e.target.value) || 1))} /><small>AI Studio mein apne model ki RPM limit dekh kar daalo.</small></label>
             <label>Ek saath calls<input type="number" min="1" max="16" value={parallel} onChange={e => setParallel(Math.min(16, Math.max(1, Number(e.target.value) || 1)))} /><small>Saare pages is ek limit mein chalte hain. 429 par apne aap rukte hain.</small></label>
+            <label>Doosri jaanch<select value={proof ? "1" : "0"} onChange={e => setProof(e.target.value === "1")}><option value="1">Haan, PDF se dobara milao (behtar)</option><option value="0">Nahi (kam calls, zyada galtiyan)</option></select><small>Har 10 questions par 1 extra Gemini call. Galti chhoti-chhoti theek hoti hai, shak wala question Review mein jata hai.</small></label>
           </div>
           <label className={`dropzone ${file ? "has-file" : ""}`} htmlFor="pdf-file"><input id="pdf-file" type="file" accept="application/pdf,.pdf" onChange={e => setFile(e.target.files?.[0] || null)} /><div className="upload-icon"><UploadCloud size={24} /></div><b>{file ? file.name : "Drop your PDF here, or browse"}</b><span>{file ? `${(file.size / 1024 / 1024).toFixed(2)} MB · Ready to extract` : "PDF files only"}</span><small>PDF</small></label>
           {server?.offline ? <div className="server-note bad"><AlertCircle size={16} /> API server nahi mila. App ko <code>npm run dev</code> se chalao.</div>
             : server?.gemini ? <div className="server-note ok"><CheckCircle2 size={16} /> Gemini key server par hai — browser mein koi key nahi jaati.</div>
             : server?.online ? <div className="server-note bad"><AlertCircle size={16} /> Vercel (learniq project) mein <code>GEMINI_API_KEY</code> daalo, phir Redeploy karo.</div>
             : <div className="key-row"><div className="key-title"><KeyRound size={17} /><div><b>Gemini API key</b><small>Sirf local testing ke liye. Behtar: <code>.env</code> mein GEMINI_API_KEY.</small></div></div><div className="key-input"><input type={showKey ? "text" : "password"} value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="Paste your Google AI Studio API key" /><button onClick={() => setShowKey(!showKey)}>{showKey ? "Hide" : "Show"}</button></div></div>}
-          <div className="run-row"><div className="run-note"><Zap size={16} /><span>Har page ke baad progress save · ruk jaye to Resume</span></div><button className="primary-btn" disabled={busy || !file} onClick={() => runExtraction()}>{busy ? <><span className="spinner" /> Processing…</> : <><Zap size={17} /> Extract questions</>}</button></div>
+          <div className="run-row"><div className="run-note"><Zap size={16} /><span>Har page ke baad progress save · ruk jaye to Resume</span></div><button className="primary-btn" disabled={busy || jsonBusy || !file} onClick={() => runExtraction()}>{busy ? <><span className="spinner" /> Processing…</> : <><Zap size={17} /> Extract questions</>}</button></div>
           {(busy || progress.label) && <div className="progress-wrap"><div className="progress-label"><b>{progress.label}</b><span>{progress.total ? `${progress.done}/${progress.total}` : ""}</span></div><div className="progress-track"><div className={!progress.total && busy ? "indeterminate" : ""} style={{ width: `${progress.total ? progress.done / progress.total * 100 : busy ? 30 : 100}%` }} /></div></div>}
         </div>
+
+        <JsonImport disabled={busy} busy={jsonBusy} setBusy={setJsonBusy} addLog={addLog} goReview={() => setPage("review")} onSaved={refresh}
+          noGemini={server?.offline ? "API server nahi mila. App ko npm run dev se chalao." : !server?.gemini && (server?.online || !apiKey.trim()) ? "Gemini key nahi hai." : ""}
+          onSave={q => { clearStop(); configureLimiter({ rpm, maxInFlight: parallel }); return saveJson({ ...q, key: geminiKey, model: modelName, log: addLog }); }} />
 
         {runs.length > 0 && <div className="panel runs">
           <div className="panel-head"><div><h3>Adhoore imports</h3><p>Ye run beech mein ruk gaye (daily limit, internet, ya tab band). Jitne pages ho chuke woh save hain; Resume abhi wale model / key se aage chalega.</p></div><span className="step">RESUME</span></div>
           {runs.map(r => <div key={r.id} className="run-item">
             <div><b>{r.file_name}</b><small>{r.progress_text || "shuru hi hua tha"} · {r.updated_at ? new Date(r.updated_at).toLocaleString() : ""}{r.status === "running" && !busy ? " · beech mein band hua" : ""}</small>{r.error && <small className="run-error"><AlertCircle size={13} /> {r.error.slice(0, 200)}</small>}</div>
-            <div className="run-actions"><button className="primary-btn" disabled={busy} onClick={() => runExtraction(r.id)}><Zap size={15} /> Resume</button><button className="icon-btn danger" disabled={busy} onClick={() => dropRun(r)}><Trash2 size={14} /></button></div>
+            <div className="run-actions"><button className="primary-btn" disabled={busy || jsonBusy} onClick={() => runExtraction(r.id)}><Zap size={15} /> Resume</button><button className="icon-btn danger" disabled={busy} onClick={() => dropRun(r)}><Trash2 size={14} /></button></div>
           </div>)}
         </div>}
 
@@ -431,7 +441,7 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       </section>}
 
       {page === "database" && <section className="content wide-content">
-        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Is computer ka local database (asli Supabase mein "Supabase mein bhejo" se jata hai) · {allQuestions.length} records · PDF order</p></div><div className="head-actions">{(brokenCount > 0 || hindiBusy) && <button className="soft-btn" onClick={repairHindi} disabled={!!hindiBusy || busy}><Sparkles size={16} /> {hindiBusy || `Tooti Hindi theek karo (${brokenCount})`}</button>}<button className="soft-btn" onClick={() => setChecking(tickedIds)} disabled={!allQuestions.length || busy}><Sparkles size={16} /> Gemini se check karo{tickedIds.length ? ` (${tickedIds.length})` : ""}</button><button className="soft-btn primary-soft" onClick={openSupabase} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
+        <div className="page-heading"><div><div className="eyebrow">LOCAL SUPABASE · TABLE EDITOR</div><h2>Questions</h2><p>Is computer ka local database (asli Supabase mein "Supabase mein bhejo" se jata hai) · {allQuestions.length} records · PDF order</p></div><div className="head-actions">{(brokenCount > 0 || hindiBusy) && <button className="soft-btn" onClick={repairHindi} disabled={!!hindiBusy || busy}><Sparkles size={16} /> {hindiBusy || `Tooti Hindi theek karo (${brokenCount})`}</button>}<button className="soft-btn" onClick={() => setWordsOpen(true)} disabled={!allQuestions.length}><SpellCheck size={16} /> Shabd theek karo{wordHits ? ` (${wordHits})` : ""}</button><button className="soft-btn" onClick={() => setChecking(tickedIds)} disabled={!allQuestions.length || busy}><Sparkles size={16} /> Gemini se check karo{tickedIds.length ? ` (${tickedIds.length})` : ""}</button><button className="soft-btn primary-soft" onClick={openSupabase} disabled={!allQuestions.length}><CloudUpload size={16} /> Supabase mein bhejo</button><button className="soft-btn primary-soft" onClick={() => setPdfOpts({ lang: "both", answers: "end", title: "", source: pdfSources[0]?.value || "table" })} disabled={!allQuestions.length}><FileText size={16} /> Download PDF</button><button className="soft-btn" onClick={exportCsv}><Download size={16} /> Export CSV</button><button className="soft-btn danger" onClick={deleteAll} disabled={!allQuestions.length && !pending.length}><Trash2 size={16} /> Delete all</button></div></div>
         <div className="table-toolbar"><div className="toolbar-left"><div className="searchbox"><Search size={17} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search any column…" /></div><select className="chapter-select" value={chapterFilter} onChange={e => setChapterFilter(e.target.value)}><option value="">All chapters</option>{chapters.map(c => <option key={c}>{c}</option>)}</select></div><span>{filtered.length} rows</span></div>
         <div className="table-wrap full-table"><table><thead><tr><th><input type="checkbox" aria-label="Sab chuno" checked={!!filtered.length && filtered.every(q => ticked.has(q.id))} onChange={e => tick(filtered.map(q => q.id), e.target.checked)} /></th><th>PDF Q.</th>{COLUMNS.map(c => <th key={c}>{c}</th>)}<th>diagram</th><th></th></tr></thead><tbody>
           {filtered.map(q => <tr key={q.id}><td><input type="checkbox" aria-label={`Question ${q.question_number || q.id} chuno`} checked={ticked.has(q.id)} onChange={e => tick([q.id], e.target.checked)} /></td><td>{q.question_number || "—"}</td>{COLUMNS.map(c => <td key={c} className={`${c === "id" ? "id-cell" : ""} ${c.endsWith("_hi") ? "hindi-cell" : ""}`}>{c === "correct_option" ? <span className="answer-tag">{q[c]}</span> : c === "created_at" ? (q[c] ? new Date(q[c]).toLocaleString() : "—") : <div className="cell-clamp" title={q[c]}>{q[c] || <span className="null">NULL</span>}</div>}</td>)}<td>{shownDiagram(q) || q.option_diagram ? <img className="thumb" src={shownDiagram(q) || q.option_diagram} alt="diagram" /> : <span className="null">—</span>}</td><td className="actions-cell"><button className="icon-btn" disabled={busy} onClick={() => setChecking([q.id])}>✨ Gemini</button><button className="icon-btn" onClick={() => setEditing({ ...q })}>Edit</button><button className="icon-btn danger" onClick={() => deleteQuestion(q.id)}><Trash2 size={15} /></button></td></tr>)}
@@ -510,7 +520,8 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       {sbStep === "choose" && sbMsg && <p className={sbMsg.ok ? "ok-note" : "bad-note"}>{sbMsg.text}</p>}
     </div></div>}
 
-    {checking && <GeminiCheck ids={checking} all={allQuestions} onFind={findByText} onRun={runCheck} onUndo={async id => { await undoSaved(id); await refresh(); }} onClose={() => { setChecking(null); setTicked(new Set()); }} />}
+    {wordsOpen && <WordCheck all={allQuestions} words={words} refresh={refresh} onClose={() => setWordsOpen(false)} />}
+    {checking && <GeminiCheck ids={checking} chat={chat} setChat={setChat} all={allQuestions} onFind={findByText} onRun={runCheck} onUndo={async id => { await undoSaved(id); await refresh(); }} onClose={() => { setChecking(null); setTicked(new Set()); }} />}
     {editing && <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && setEditing(null)}><div className="edit-modal">
       <div className="modal-head"><h3>Edit question #{editing.id}{editing.question_number ? ` · PDF Q${editing.question_number}` : ""}{editing.page ? ` · page ${editing.page}` : ""}</h3><button className="icon-btn" onClick={() => setEditing(null)}><X /></button></div>
       <DiagramTools row={editing} onPatch={patch => setEditing(e => ({ ...e, ...patch }))} {...diagramProps} />
@@ -520,6 +531,51 @@ math{font-size:1.08em}.qt{line-height:1.55;font-weight:600}.qt.hi{font-family:'N
       </div>
       <button className="primary-btn" onClick={saveEdit}>Save changes</button>
     </div></div>}
+  </div>;
+}
+
+/* ============================ IMPORT JSON ============================ */
+function JsonImport({ disabled, busy, setBusy, noGemini, onSave, onSaved, goReview, addLog }) {
+  const [file, setFile] = useState(null);   // { name, prepared }
+  const [check, setCheck] = useState(true);
+  const [prog, setProg] = useState(null);
+  const [say, setSay] = useState(null);     // { bad, text, review }
+  const input = useRef(null);
+  async function choose(f) {
+    if (!f) return;
+    setSay(null); setFile(null); setBusy(true);
+    try {
+      if (!/\.json$/i.test(f.name)) throw new Error("Sirf .json file chuno.");
+      setFile({ name: f.name, prepared: await prepareJson(readJson(await f.text())) });
+    } catch (e) { setSay({ bad: true, text: `${e.message} Kuch save nahi hua.` }); }
+    setBusy(false);
+  }
+  async function save() {
+    if (check && noGemini) return setSay({ bad: true, text: `${noGemini} "Gemini se answer check karo" ka tick hatao, ya pehle ise theek karo.` });
+    setBusy(true); setSay(null);
+    try {
+      const r = await onSave({ prepared: file.prepared, fileName: file.name, check, progress: setProg });
+      setFile(null); setSay({ text: `${r.saved} questions Question Bank mein, ${r.held} Review mein.`, review: r.held > 0 });
+      addLog(`✔ ${file.name}: ${r.saved} save · ${r.held} Review mein`);
+      await onSaved();
+    } catch (e) { setSay({ bad: true, text: `Save nahi hua: ${String(e.message).slice(0, 200)}` }); }
+    setProg(null); setBusy(false);
+  }
+  const p = file?.prepared, why = new Map();
+  p?.items.forEach(it => [...it.reasons, it.repeat].filter(Boolean).forEach(r => { const k = r.replace(/ \(.*$/, ""); why.set(k, (why.get(k) || 0) + 1); }));
+  return <div className="panel json-panel">
+    <div className="panel-head"><div><h3>Import JSON</h3><p>Taiyar questions ki .json file. Ye pehle isi computer ke Question Bank mein aate hain, phir "Supabase mein bhejo" se jate hain.</p></div><span className="step">JSON</span></div>
+    <input ref={input} type="file" accept=".json,application/json" hidden aria-label="JSON file" onChange={e => { choose(e.target.files?.[0]); e.target.value = ""; }} />
+    {!p && <button className="soft-btn" disabled={busy || disabled} onClick={() => input.current.click()}><FileJson size={16} /> {busy ? "File padh rahe hain…" : "JSON file chuno"}</button>}
+    {p && <>
+      <dl className="json-info"><div><dt>File</dt><dd>{file.name}</dd></div><div><dt>Subject</dt><dd>{p.subject || "(khali)"}</dd></div><div><dt>Chapter</dt><dd>{p.chapter_name_en || "(khali)"}{p.chapter_name_hi ? ` / ${p.chapter_name_hi}` : ""}</dd></div>
+        <div><dt>Total</dt><dd>{p.total}</dd></div><div><dt>Sahi (Question Bank)</dt><dd className="ok-cell">{p.clean}</dd></div><div><dt>Review</dt><dd className={p.review ? "warn-cell" : ""}>{p.review}</dd></div></dl>
+      {why.size > 0 && <ul className="json-why">{[...why].map(([k, n]) => <li key={k}>{k}: {n}</li>)}</ul>}
+      <label className="json-check"><input type="checkbox" checked={check} disabled={busy} onChange={e => setCheck(e.target.checked)} /><span>Gemini se answer check karo<small>Gemini khud hal karta hai, use file ka answer nahi dikhta. Answer alag aaye to question Review mein jata hai, isliye Review ki ginti badh sakti hai. Har 10 questions = 1 call.</small></span></label>
+      {prog && <div className="progress-wrap"><div className="progress-label"><b>Answer check ho rahe hain…</b><span>{prog.done}/{prog.total}</span></div><div className="progress-track"><div style={{ width: `${prog.total ? prog.done / prog.total * 100 : 0}%` }} /></div></div>}
+      <div className="dt-actions"><button className="primary-btn" disabled={busy || disabled} onClick={save}>{busy ? <span className="spinner" /> : <CheckCircle2 size={16} />} Save karo</button><button className="soft-btn" disabled={busy} onClick={() => { setFile(null); setSay(null); }}>Cancel</button></div>
+    </>}
+    {say && <p className={`check-note ${say.bad ? "bad" : "ok"}`}>{say.bad ? <AlertCircle size={13} /> : <CheckCircle2 size={13} />} {say.text}{say.review && <button className="link-btn" onClick={goReview}>Review kholo</button>}</p>}
   </div>;
 }
 
@@ -554,11 +610,12 @@ function Report({ report, goReview }) {
 /* ========================= DIAGRAM TOOLS ========================= */
 // Shows the original crop, the approved clean version and a new candidate side by side.
 // onPatch({ diagram | option_diagram | diagram_svg | diagram_spec }) — the caller decides where it is saved.
-function DiagramTools({ row, onPatch, geminiKey, model, flash }) {
+function DiagramTools({ row, onPatch, geminiKey, model, flash, withPdf }) {
   const [crop, setCrop] = useState(null); // "diagram" | "option_diagram"
+  const [upload, setUpload] = useState(null); // the same, for an image from the computer or the clipboard
   const [cand, setCand] = useState(null);
   const [busy, setBusy] = useState(false);
-  const canCrop = !!row.import_id;
+  const canCrop = !!withPdf?.has(row.import_id); // a JSON import has no PDF
   async function makeClean() {
     setBusy(true);
     try {
@@ -576,15 +633,45 @@ function DiagramTools({ row, onPatch, geminiKey, model, flash }) {
       {row.option_diagram && <figure><img src={row.option_diagram} alt="option figures" /><figcaption>Options (A)–(D)</figcaption></figure>}
     </div>}
     <div className="dt-actions">
-      <button className="icon-btn" disabled={!canCrop} title={canCrop ? "" : "Purane import mein PDF save nahi hai"} onClick={() => setCrop("diagram")}><Crop size={13} /> {row.diagram ? "Figure re-crop" : "Figure crop karo"}</button>
+      <button className="icon-btn" disabled={!canCrop} title={canCrop ? "" : "Is import ki PDF nahi hai. Image upload karo."} onClick={() => setCrop("diagram")}><Crop size={13} /> {row.diagram ? "Figure re-crop" : "Figure crop karo"}</button>
       <button className="icon-btn" disabled={!canCrop} onClick={() => setCrop("option_diagram")}><Crop size={13} /> {row.option_diagram ? "Options re-crop" : "Options ki figure crop karo"}</button>
+      <button className="icon-btn" onClick={() => setUpload("diagram")}><ImagePlus size={13} /> Figure: Image upload karo</button>
+      <button className="icon-btn" onClick={() => setUpload("option_diagram")}><ImagePlus size={13} /> Options: Image upload karo</button>
       {row.diagram && <button className="icon-btn" disabled={busy} onClick={makeClean}><Sparkles size={13} /> {busy ? "Ban raha hai…" : "Make clean version"}</button>}
       {row.diagram && <button className="icon-btn danger" onClick={() => onPatch({ diagram: "", diagram_svg: "", diagram_spec: "" })}><Trash2 size={13} /> Figure hatao</button>}
       {row.option_diagram && <button className="icon-btn danger" onClick={() => onPatch({ option_diagram: "" })}><Trash2 size={13} /> Options figure hatao</button>}
     </div>
+    {upload && <ImageModal title={upload === "diagram" ? "Figure" : "Options (A)–(D) ek hi image mein"} onClose={() => setUpload(null)}
+      onSave={url => { onPatch(upload === "diagram" ? { diagram: url, diagram_svg: "", diagram_spec: "" } : optionPatch(row, url)); setUpload(null); }} />}
     {crop && <CropModal importId={row.import_id} page={row.page || 1} title={crop === "diagram" ? "Figure" : "Options (A)–(D) labels ke saath"} onClose={() => setCrop(null)}
       onSave={url => { onPatch({ [crop]: url, ...(crop === "diagram" ? { diagram_svg: "", diagram_spec: "" } : {}) }); setCrop(null); }} />}
   </div>;
+}
+
+// an options picture: empty option texts get "Figure (A)" / "चित्र (A)" …
+const optionPatch = (row, url) => { const q = nameOptionFigures({ ...row, option_diagram: url }); return { option_diagram: url, ...Object.fromEntries(["a", "b", "c", "d"].flatMap(k => [`option_${k}_en`, `option_${k}_hi`]).filter(f => q[f] !== row[f]).map(f => [f, q[f]])) }; };
+
+// "Image upload karo": choose a file, or paste a copied picture with Ctrl+V.
+function ImageModal({ title, onSave, onClose }) {
+  const [img, setImg] = useState("");
+  const [err, setErr] = useState("");
+  async function take(file) {
+    if (!file) return;
+    setErr("");
+    try { setImg(await imageToDataUrl(file)); } catch (e) { setImg(""); setErr(e.message); }
+  }
+  useEffect(() => {
+    const paste = e => { const f = [...(e.clipboardData?.files || [])].find(x => x.type.startsWith("image/")); e.preventDefault(); if (f) take(f); else setErr("Clipboard mein image nahi hai. Pehle image copy karo."); };
+    window.addEventListener("paste", paste);
+    return () => window.removeEventListener("paste", paste);
+  }, []);
+  return <div className="modal-backdrop crop-backdrop" onClick={e => e.target === e.currentTarget && onClose()}><div className="edit-modal pdf-modal">
+    <div className="modal-head"><h3>Image upload karo · {title}</h3><button className="icon-btn" aria-label="Band karo" onClick={onClose}><X /></button></div>
+    <label className="dropzone image-drop"><input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => { take(e.target.files?.[0]); e.target.value = ""; }} />
+      {img ? <img src={img} alt="chuni hui image" /> : <><div className="upload-icon"><ImagePlus size={24} /></div><b>Image chuno, ya Ctrl+V se paste karo</b><span>PNG, JPG ya WebP. Badi image apne aap chhoti ho jayegi.</span></>}</label>
+    {err && <p className="bad-note">{err}</p>}
+    <div className="dt-actions"><button className="soft-btn" onClick={onClose}>Cancel</button><button className="primary-btn" disabled={!img} onClick={() => onSave(img)}>Ye image lagao</button></div>
+  </div></div>;
 }
 
 // Manual re-crop: the PDF page is shown, drag a box around the figure, save.
@@ -632,62 +719,140 @@ function CropModal({ importId, page, title, onSave, onClose }) {
 /* ===================== QUESTION BANK: GEMINI CHECK ===================== */
 const FIELD_NAMES = { question_text_en: "Question (English)", question_text_hi: "Question (Hindi)", solution_short_en: "Explanation (English)", solution_short_hi: "Explanation (Hindi)", exam_year: "Exam year", diagram: "Diagram", option_diagram: "Options ka diagram",
   ...Object.fromEntries(["a", "b", "c", "d"].flatMap(k => [[`option_${k}_en`, `Option ${k.toUpperCase()} (English)`], [`option_${k}_hi`, `Option ${k.toUpperCase()} (Hindi)`]])) };
-// ids given (ticked rows / one row): those questions. No ids: the admin writes which questions and what is wrong,
-// Gemini finds them, then each one is corrected with its own part of the message.
-function GeminiCheck({ ids, all, onFind, onRun, onUndo, onClose }) {
-  const free = !ids.length;
-  const [items, setItems] = useState(() => ids.map(id => ({ id, instruction: "" })));
-  const [finding, setFinding] = useState(false);
-  const [say, setSay] = useState(null); // { bad, text }
-  const questions = items.map(it => all.find(q => q.id === it.id)).filter(Boolean);
-  const wish = new Map(items.map(it => [it.id, it.instruction]));
+// A chat: the admin writes what is wrong (one line or a long list), Gemini finds the questions, corrects them and answers.
+// The next message may refer to what was said before. ids given (ticked rows / one row): only those questions.
+function GeminiCheck({ ids, all, chat, setChat, onFind, onRun, onUndo, onClose }) {
   const [ask, setAsk] = useState("");
   const [busy, setBusy] = useState(false);
-  const [results, setResults] = useState({}); // id → { busy } | { error } | { changed, before, after, reasons } | { undone }
-  const set = (id, r) => setResults(v => ({ ...v, [id]: r }));
-  const done = questions.filter(q => results[q.id] && !results[q.id].busy).length;
-  async function run() {
-    setBusy(true); setResults({}); setSay(null);
+  const end = useRef(null);
+  const byId = useMemo(() => new Map(all.map(q => [q.id, q])), [all]);
+  const name = id => { const q = byId.get(id); return `Q${q?.question_number || id}`; };
+  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [chat.length, busy]);
+  const patch = fn => setChat(c => c.map((t, i) => (i === c.length - 1 ? { ...t, ...fn(t) } : t))); // the turn being answered
+  // what Gemini is told about its own earlier turns
+  const history = chat.map(t => t.role === "admin" ? t : { role: "gemini", text: [t.text, ...(t.items || []).map(it => { const r = t.results[it.id]; return r?.changed?.length ? `${name(it.id)}: ${r.undone ? "taken back by the admin" : `corrected ${r.changed.join(", ")}`}` : r?.error ? `${name(it.id)}: failed` : ""; })].filter(Boolean).join("\n") });
+  async function send() {
+    const text = ask.trim(); if (busy || (!text && !ids.length)) return;
+    setBusy(true); setAsk("");
+    setChat(c => [...c, { role: "admin", text: text || "Poora question check karo" }, { role: "gemini", text: "", items: [], results: {}, busy: text ? "Samajh raha hoon, questions dhoondh raha hoon…" : "Shuru…" }]);
     try {
-      let list = items.map(it => ({ id: it.id, instruction: ask.trim() }));
-      if (free) {
-        setItems([]); setFinding(true);
-        const r = await onFind(ask.trim());
-        setFinding(false); setItems(r.items); list = r.items;
-        if (!list.length) return setSay({ bad: true, text: r.message || "Koi question nahi mila. PDF wala question number aur chapter likho." });
-        if (r.message) setSay({ bad: true, text: r.message });
-        if (list.length > 10 && !confirm(`${list.length} questions mile. Sabko check karke theek karein? Lagbhag ${list.length * 2} Gemini calls lagenge.`)) return setSay({ bad: false, text: `${list.length} questions mile, kuch badla nahi gaya.` });
+      const r = text ? await onFind({ text, history, ids }) : { items: ids.map(id => ({ id, instruction: "" })), message: "" };
+      if (!r.items.length) return patch(() => ({ text: r.message || "Koi question nahi mila. PDF wala question number aur chapter likho." }));
+      patch(() => ({ text: r.message, items: r.items }));
+      if (r.items.length > 10) {
+        const n = await countCalls(r.items);
+        if (!confirm(`${r.items.length} questions mile. Sabko check karke theek karein? Lagbhag ${n} Gemini calls lagenge.`)) return patch(() => ({ text: `${r.message ? r.message + "\n" : ""}${r.items.length} questions mile the, kuch badla nahi gaya.`, items: [] }));
       }
-      await onRun(list, set);
-    } catch (e) { setSay({ bad: true, text: `Nahi hua: ${String(e.message).slice(0, 200)}` }); }
-    finally { setFinding(false); setBusy(false); }
+      patch(() => ({ busy: "Theek kar raha hoon…" }));
+      await onRun({ items: r.items, text: text || "Check every field against the page.", history, onOne: (id, res) => patch(t => ({ results: { ...t.results, [id]: res } })) });
+    } catch (e) { patch(t => ({ bad: true, text: `${t.text ? t.text + "\n" : ""}Ruk gaya: ${String(e.message).slice(0, 200)}` })); }
+    finally { patch(() => ({ busy: "" })); setBusy(false); }
   }
-  async function undo(id) { await onUndo(id); set(id, { undone: true }); }
+  async function undo(turn, id) { await onUndo(id); setChat(c => c.map((t, i) => (i === turn ? { ...t, results: { ...t.results, [id]: { ...t.results[id], undone: true } } } : t))); }
+  // the last turn that changed a question is the one that can be taken back
+  const lastFor = id => { for (let i = chat.length - 1; i >= 0; i--) if (chat[i].results?.[id]?.changed?.length) return i; return -1; };
+  function report() {
+    const cell = v => `"${(/^data:/.test(v) ? "(photo)" : String(v ?? "")).replace(/"/g, '""')}"`;
+    const rows = chat.flatMap(t => (t.items || []).flatMap(it => { const r = t.results[it.id], q = byId.get(it.id); if (!r || r.undone) return [];
+      return [...(r.changed || []).map(f => [q?.question_number, q?.chapter_name_en, FIELD_NAMES[f] || f, r.before[f], r.after[f], ""]), ...(r.reasons || []).map(x => [q?.question_number, q?.chapter_name_en, "", "", "", x])]; }));
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["\ufeff" + [["Question", "Chapter", "Field", "Pehle", "Ab", "Note"], ...rows].map(r => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" }));
+    a.download = "learniq-correction-report.csv"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  const anyChange = chat.some(t => Object.values(t.results || {}).some(r => r.changed?.length || r.reasons?.length));
   const show = (f, v) => (/diagram/.test(f) ? (v ? <img className="thumb" src={v} alt={FIELD_NAMES[f]} /> : "—") : v ? <MathText text={v} /> : "(khali)");
-  return <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !busy && onClose()}><div className="edit-modal check-modal">
-    <div className="modal-head"><h3>Gemini se check karo{free ? "" : ` · ${questions.length} question${questions.length > 1 ? "s" : ""}`}</h3><button className="icon-btn" aria-label="Band karo" disabled={busy} onClick={onClose}><X /></button></div>
-    <div className="review-ask">
-      <textarea autoFocus maxLength={free ? 3000 : 1000} value={ask} disabled={busy} onChange={e => setAsk(e.target.value)} placeholder={free ? "Likho kaunse questions mein kya galti hai. Jaise: Current Electricity ke Q5 aur Q12 ki Hindi galat hai, Q20 ka formula toota hai, theek karo · Electrostatics ke Q10 se Q15 check karo · jis question mein potentiometer hai uska explanation aasaan karo" : "Kya galti hai, Hindi / English / Hinglish mein likho. Jaise: Hindi ki spelling galat hai, PDF se theek karo · option C ka formula galat hai · explanation aasaan karo. Khali chhodo to Gemini poora question khud check karega."} />
-      <div><small>Answer nahi badlega (uske liye Edit). Har question = lagbhag 2 Gemini calls.</small><button className="primary-btn" disabled={busy || (free ? !ask.trim() : !questions.length)} onClick={run}>{finding ? <><span className="spinner" /> Questions dhoondh raha hai…</> : busy ? <><span className="spinner" /> {done}/{questions.length} ho gaye…</> : <><Sparkles size={14} /> Check karke theek karo</>}</button></div>
+  const result = (t, turn) => {
+    const rs = t.items.map(it => ({ id: it.id, q: byId.get(it.id), r: t.results[it.id] }));
+    const done = rs.filter(x => x.r && !x.r.busy), changed = done.filter(x => x.r.changed?.length), failed = done.filter(x => x.r.error);
+    const sent = changed.filter(x => x.q?.synced_at).length, shown = done.filter(x => x.r.changed?.length || x.r.error || x.r.reasons?.length);
+    return <>
+      <p className="check-note">{t.busy ? `${done.length}/${rs.length} question ho gaye` : `${rs.length} questions dekhe: ${changed.length} mein badla, ${done.length - changed.length - failed.length} waise hi${failed.length ? `, ${failed.length} nahi hue` : ""}.`}{!t.busy && sent > 0 && ` ${sent} Supabase mein ja chuke hain, unhe "Add again" se bhejo.`}</p>
+      {shown.map(({ id, q, r }) => <details className="check-item" key={id} open={shown.length <= 5}>
+        <summary className="check-head"><b>{name(id)}</b><span>{r.error ? "nahi hua" : r.undone ? "purana wapas aa gaya" : r.changed.length ? `${r.changed.length} jagah badla` : "dekho"}{r.reasons?.length ? " · dhyan do" : ""}</span></summary>
+        {q && <p className="review-q"><MathText text={q.question_text_en || q.question_text_hi} /></p>}
+        {r.error && <p className="check-note bad"><AlertCircle size={13} /> {r.error}</p>}
+        {(r.reasons || []).map((x, i) => <p className="check-note bad" key={i}><AlertCircle size={13} /> {x}</p>)}
+        {!r.undone && (r.changed || []).filter(f => FIELD_NAMES[f]).map(f => <div className="check-diff" key={f}><b>{FIELD_NAMES[f]}</b><div className="old"><small>Pehle</small><div>{show(f, r.before[f])}</div></div><div className="new"><small>Ab</small><div>{show(f, r.after[f])}</div></div></div>)}
+        {!r.undone && r.changed?.length > 0 && q?.gemini_before && lastFor(id) === turn && <button className="icon-btn" disabled={busy} onClick={() => undo(turn, id)}>Purana wapas lao</button>}
+      </details>)}
+    </>;
+  };
+  return <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !busy && onClose()}><div className="edit-modal check-modal chat-modal">
+    <div className="modal-head"><h3>Gemini se baat karo{ids.length ? ` · ${ids.length <= 4 ? ids.map(name).join(", ") : `${ids.length} chune hue questions`}` : ""}</h3><div className="chat-tools">{anyChange && <button className="icon-btn" disabled={busy} onClick={report}><Download size={13} /> Report</button>}{chat.length > 0 && <button className="icon-btn" disabled={busy} onClick={() => setChat([])}>Nayi baat</button>}<button className="icon-btn" aria-label="Band karo" disabled={busy} onClick={onClose}><X /></button></div></div>
+    <div className="chat-list">
+      {!chat.length && <p className="chat-empty">Likho kis question mein kya galti hai, ya poori list paste karo. Jaise: "Optics ke sab questions PDF se check karo" ya "Q12 ka option C galat hai". Phir usi par aage bhi baat kar sakte ho: "Q12 ki Hindi abhi bhi galat hai".</p>}
+      {chat.map((t, i) => <div className={`chat-turn ${t.role}`} key={i}>
+        {t.text && <div className={`chat-text ${t.bad ? "bad" : ""}`}>{t.text}</div>}
+        {t.busy && <p className="check-note"><span className="spinner dark" /> {t.busy}</p>}
+        {t.items?.length > 0 && result(t, i)}
+      </div>)}
+      <div ref={end} />
     </div>
-    {say && <p className={`check-note ${say.bad ? "bad" : ""}`}><AlertCircle size={13} /> {say.text}</p>}
-    <div className="check-list">{questions.map(q => {
-      const r = results[q.id];
-      const fields = (r?.changed || []).filter(f => FIELD_NAMES[f]);
-      return <div className="check-item" key={q.id}>
-        <div className="check-head"><b>Q{q.question_number || q.id}</b><span>{q.chapter_name_en} · Answer {q.correct_option || "—"}</span>
-          {q.gemini_before && !r?.busy && <button className="icon-btn" disabled={busy} onClick={() => undo(q.id)}>Purana wapas lao</button>}</div>
-        <p className="review-q"><MathText text={q.question_text_en || q.question_text_hi} /></p>
-        {q.question_text_hi && q.question_text_en && <p className="review-q hi"><MathText text={q.question_text_hi} /></p>}
-        {free && wish.get(q.id) && <p className="check-note">Kaam: {wish.get(q.id)}</p>}
-        {r?.busy && <p className="check-note"><span className="spinner dark" /> Gemini check kar raha hai…</p>}
-        {r?.error && <p className="check-note bad"><AlertCircle size={13} /> Nahi hua: {r.error}</p>}
-        {r?.undone && <p className="check-note">Purana wapas aa gaya.</p>}
-        {r?.changed && <p className="check-note ok"><CheckCircle2 size={13} /> {fields.length ? `${fields.length} jagah badla:` : "Koi galti nahi mili, kuch nahi badla."}</p>}
-        {fields.map(f => <div className="check-diff" key={f}><b>{FIELD_NAMES[f]}</b><div className="old"><small>Pehle</small><div>{show(f, r.before[f])}</div></div><div className="new"><small>Ab</small><div>{show(f, r.after[f])}</div></div></div>)}
-        {(r?.reasons || []).map((x, i) => <p className="check-note bad" key={i}><AlertCircle size={13} /> {x}</p>)}
-      </div>;
-    })}</div>
+    <form className="chat-box" onSubmit={e => { e.preventDefault(); send(); }}>
+      <textarea autoFocus aria-label="Gemini ko message" maxLength={MAX_ASK} value={ask} disabled={busy} onChange={e => setAsk(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }} placeholder={ids.length ? "Kya galti hai? Khali bhejo to poora question check hoga." : chat.length ? "Aage kya karna hai?" : "Yahan likho ya paste karo…"} />
+      <div><small>{ask.length > 1000 ? `${ask.length.toLocaleString("en-IN")} / ${MAX_ASK.toLocaleString("en-IN")} akshar · ` : ""}Answer nahi badlega (uske liye Edit). Bhejo: Ctrl + Enter</small><button className="primary-btn" disabled={busy || (!ask.trim() && !ids.length)}>{busy ? <span className="spinner" /> : <Sparkles size={14} />} Bhejo</button></div>
+    </form>
+  </div></div>;
+}
+
+/* ===================== QUESTION BANK: WORD CHECK (code only) ===================== */
+function WordCheck({ all, words, refresh, onClose }) {
+  const [wrong, setWrong] = useState("");
+  const [right, setRight] = useState("");
+  const [guesses, setGuesses] = useState({}); // suspect word → right word typed by the admin
+  const [skip, setSkip] = useState(() => new Set());
+  const [last, setLast] = useState(null); // what the last "theek karo" changed, to take it back
+  const [say, setSay] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const list = useMemo(() => allWords(words), [words]);
+  const pairs = list.filter(w => w.right && !w.builtIn), built = list.filter(w => w.builtIn), fine = list.filter(w => !w.right);
+  const hits = useMemo(() => { const rules = compile(list); return rules.length ? all.map(q => ({ q, patch: wordPatch(q, rules) })).filter(h => Object.keys(h.patch).length) : []; }, [all, list]);
+  const doubts = useMemo(() => suspects(all, list), [all, list]);
+  const picked = hits.filter(h => !skip.has(h.q.id));
+  const act = async fn => { setBusy(true); setSay(null); try { await fn(); } catch (e) { setSay({ bad: true, text: String(e.message || e) }); } await refresh(); setBusy(false); };
+  const add = (w, r) => act(async () => { await addWord(w, r); });
+  const addTyped = () => act(async () => { await addWord(wrong, right); setWrong(""); setRight(""); });
+  const apply = () => act(async () => {
+    const done = await applyWords(picked.map(h => h.q.id)); setLast(done);
+    const sent = done.filter(d => all.find(q => q.id === d.id)?.synced_at).length;
+    setSay({ text: `${done.length} questions theek ho gaye.${sent ? ` Inme se ${sent} Supabase mein ja chuke hain, unhe "Add again" se bhejo.` : ""}` });
+  });
+  const undo = () => act(async () => { const n = await undoWords(last); setLast(null); setSay({ text: `${n} questions ka purana text wapas aa gaya.` }); });
+  return <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !busy && onClose()}><div className="edit-modal check-modal">
+    <div className="modal-head"><h3>Shabd theek karo</h3><button className="icon-btn" aria-label="Band karo" disabled={busy} onClick={onClose}><X /></button></div>
+    <form className="review-ask" onSubmit={e => { e.preventDefault(); addTyped(); }}>
+      <div className="word-add">
+        <label>Galat shabd<input autoFocus value={wrong} onChange={e => setWrong(e.target.value)} placeholder="विधुत" /></label>
+        <label>Sahi shabd<input value={right} onChange={e => setRight(e.target.value)} placeholder="विद्युत" /></label>
+        <button className="primary-btn" disabled={busy || !wrong.trim() || !right.trim()}>Dhoondho</button>
+      </div>
+      <small>Hindi ya English. Poora shabd likho. Ye list yaad rehti hai aur nayi PDF par apne aap lagti hai. Answer, formula aur number nahi badalte, Gemini nahi lagta.</small>
+    </form>
+    {say && <p className={`check-note ${say.bad ? "bad" : "ok"}`}>{say.bad ? <AlertCircle size={13} /> : <CheckCircle2 size={13} />} {say.text}{last?.length > 0 && !say.bad && <button className="link-btn" disabled={busy} onClick={undo}>Wapas lao</button>}</p>}
+    <div className="check-list">
+      {hits.length > 0 && <section className="word-sec">
+        <div className="word-head"><b>{hits.length} questions mein galat shabd mile</b><button className="primary-btn" disabled={busy || !picked.length} onClick={apply}>{picked.length} questions theek karo</button></div>
+        {hits.slice(0, 100).map(({ q, patch }) => <div className="check-item" key={q.id}>
+          <label className="check-head"><input type="checkbox" checked={!skip.has(q.id)} disabled={busy} onChange={e => setSkip(s => { const n = new Set(s); e.target.checked ? n.delete(q.id) : n.add(q.id); return n; })} /><b>Q{q.question_number || q.id}</b><span>{q.chapter_name_en}</span></label>
+          {Object.keys(patch).map(f => <div className="check-diff" key={f}><b>{FIELD_NAMES[f]}</b><div className="old"><small>Pehle</small><div><MathText text={q[f]} /></div></div><div className="new"><small>Ab</small><div><MathText text={patch[f]} /></div></div></div>)}
+        </div>)}
+        {hits.length > 100 && <p className="check-note">Yahan pehle 100 dikh rahe hain. Button sab {picked.length} theek karega.</p>}
+      </section>}
+      {pairs.length > 0 && !hits.length && <p className="check-note ok"><CheckCircle2 size={13} /> Tumhari list ka koi galat shabd ab questions mein nahi hai.</p>}
+      <section className="word-sec">
+        <div className="word-head"><b>Code ko ye shabd galat lag rahe hain{doubts.length ? ` (${doubts.length})` : ""}</b></div>
+        {doubts.length ? <p className="check-note">Ye sirf shak hai. Sahi shabd dekh kar "Galat hai" dabao, ya "Sahi hai" to dobara nahi dikhega.</p> : <p className="check-note ok">Koi shak wala shabd nahi mila.</p>}
+        {doubts.slice(0, 60).map(d => { const g = guesses[d.word] ?? d.guess; return <div className="word-row" key={d.word}>
+          <div><b>{d.word}</b><small>{d.why} · {d.count} question{d.count > 1 ? "s" : ""}</small><small>Q{d.example.n}: …{d.example.before}<mark>{d.example.hit}</mark>{d.example.after}…</small></div>
+          <input aria-label={`${d.word} ka sahi shabd`} value={g} placeholder="sahi shabd" onChange={e => setGuesses({ ...guesses, [d.word]: e.target.value })} />
+          <button className="icon-btn" disabled={busy || !g.trim()} onClick={() => add(d.word, g)}>Galat hai</button>
+          <button className="icon-btn" disabled={busy} onClick={() => act(() => markFine(d.word))}>Sahi hai</button>
+        </div>; })}
+        {doubts.length > 60 && <p className="check-note">Pehle 60 dikh rahe hain, baaki inke baad aayenge.</p>}
+      </section>
+      {<details className="word-sec"><summary>Poori list ({pairs.length} tumhare, {built.length} pehle se, {fine.length} sahi maane)</summary>
+        <div className="word-chips">{[...pairs, ...fine, ...built].map(w => <span key={w.wrong}>{w.right ? `${w.wrong} → ${w.right}` : `${w.wrong} (sahi)`}<button aria-label={`${w.wrong} list se hatao`} disabled={busy} onClick={() => act(() => (w.builtIn ? markFine(w.wrong) : removeWord(w.wrong)))}><X size={12} /></button></span>)}</div>
+      </details>}
+    </div>
   </div></div>;
 }
 
@@ -707,7 +872,11 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
     await onFix(item, ask.trim());
   }
   // figure changes are saved on the held question at once, so they are kept even before approval
-  async function patchDiagram(patch) { const next = { ...data, ...patch }; setData(next); await db.pending_questions.update(item.id, { data: next }); }
+  const [reasons, setReasons] = useState(item.reasons || []);
+  async function patchDiagram(patch) {
+    const next = { ...data, ...patch }, left = next.diagram || next.option_diagram ? reasons.filter(r => !noFigureYet(r)) : reasons;
+    setData(next); setReasons(left); await db.pending_questions.update(item.id, { data: next, reasons: left });
+  }
   async function go() {
     setBusy(true);
     const changed = Object.fromEntries(Object.entries(edits).filter(([f, val]) => val !== data[f]));
@@ -723,9 +892,9 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
         <button className="icon-btn danger" onClick={() => onReject(item)} disabled={busy}><Trash2 size={13} /> Hatao</button>
       </div>
     </div>
-    <div className="review-reasons">{(item.reasons || []).map((r, i) => <span key={i}><AlertCircle size={13} /> {r}</span>)}</div>
+    <div className="review-reasons">{reasons.map((r, i) => <span key={i}><AlertCircle size={13} /> {r}</span>)}</div>
     {askOpen && <div className="review-ask">
-      <textarea autoFocus maxLength={1000} value={ask} disabled={fixing} onChange={e => setAsk(e.target.value)} placeholder="Hindi, English ya Hinglish mein likho kya theek karna hai. Jaise: option B ka formula galat hai, PDF se dekh kar theek karo · explanation aur aasaan karo · diagram dobara crop karo" />
+      <textarea autoFocus maxLength={MAX_ASK} value={ask} disabled={fixing} onChange={e => setAsk(e.target.value)} placeholder="Hindi, English ya Hinglish mein likho kya theek karna hai. Jaise: option B ka formula galat hai, PDF se dekh kar theek karo · explanation aur aasaan karo · diagram dobara crop karo" />
       <div><small>Answer PDF wala hi rahega. Explanation har baar nayi likhi jayegi.</small><button className="primary-btn" disabled={!ask.trim() || fixing || busy} onClick={fixWithPrompt}>{fixing ? <><span className="spinner" /> Theek ho raha hai…</> : <><Sparkles size={14} /> Is prompt se theek karo</>}</button></div>
     </div>}
 
@@ -741,12 +910,12 @@ function ReviewCard({ item, onApprove, onReject, onFix, fixing, diagramProps }) 
         <span className="t-letter">{k}</span>
         <span className="review-otext"><MathText text={en} />{en && hi && en !== hi ? <><br /><span className="hi"><MathText text={hi} /></span></> : !en ? <span className="hi"><MathText text={hi} /></span> : null}</span>
         <span className="review-tags">
-          {item.printed_answer === k && <em className="tag-pdf">PDF</em>}
+          {item.printed_answer === k && <em className="tag-pdf">{/\.json$/i.test(item.file_name || "") ? "JSON" : "PDF"}</em>}
           {item.ai_answer === k && <em className="tag-ai">Solver</em>}
         </span>
       </button>;
     })}</div>
-    {item.ai_reason && <p className="review-reason"><b>Explanation ({item.ai_answer}):</b> <MathText text={item.ai_reason} /></p>}
+    {item.ai_reason && <p className="review-reason"><b>Explanation{item.ai_answer ? ` (${item.ai_answer})` : ""}:</b> <MathText text={item.ai_reason} /></p>}
 
     <div className="review-foot">
       <span>{answer ? `Final answer: ${answer}` : "Pehle sahi answer chuno"}</span>

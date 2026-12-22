@@ -122,14 +122,26 @@ The same repo feeds two Vercel projects: `raftaar-sync` (root folder) and `learn
 - Questions live in the browser (IndexedDB) **per site**: those on `localhost:5173` are not visible online, nor on another device.
 - Vercel refuses requests over 4.5 MB; pages go as pictures (about 0.5 MB each), so this is not a problem.
 
+## Import JSON
+
+PDF Import page → Import JSON (`src/json-import.js`). Format: `subject`, `chapter_name_en`, `chapter_name_hi` and `questions[]` with
+`question_number`, `question_text_en/_hi`, `option_a_en/_hi` … `option_d_en/_hi`, `correct_option` (A–D), `solution_short_en/_hi`,
+`exam_year`, `needs_diagram`, and optionally `diagram` / `option_diagram` (webp, png or jpeg data URL under 1 MB). Clean questions
+go to the Question Bank, the rest to Review with a reason. "Gemini se answer check karo" solves each question without seeing the
+file's answer; a different answer only sends it to Review. A figure can be added there with "Image upload karo" (file or Ctrl+V).
+
+## Question Bank: Shabd theek karo
+
+Code only, no Gemini (`src/words.js`). Write a wrong word and the right word; every saved question with that word is listed with Pehle / Ab, and "theek karo" corrects the ticked ones. The window also lists words that look wrong to the code; these are only suggestions. Formulas, numbers and the answer are not changed. The word list is kept in this browser (`word_fixes`).
+
 ## Question Bank: Gemini se check karo
 
-Type which questions are wrong and how ("Current Electricity ke Q5 aur Q12 ki Hindi galat hai, Q20 ka formula toota hai").
-One Gemini call finds them, then each is corrected with its own part of the message (more than 10: it asks first). Or tick
-questions / press ✨ Gemini on one row and type what is wrong; empty = a full check. Gemini compares
-the question with the picture of its PDF page and corrects it in the local database. Old and new text are shown side by
-side, and "Purana wapas lao" undoes the last fix. The answer never changes; use Edit for that. Questions already in
-Supabase then need "Add again".
+A chat (up to 30,000 characters per message). Write what is wrong, or paste a long list with rules for a whole chapter, then go on
+with follow-ups ("Q12 ki Hindi abhi bhi galat hai"). One Gemini call finds the questions; questions of the same page (up to 6)
+are then corrected in one call, compared with the picture of the PDF page. More than 10 questions: it asks first. Tick
+questions / press Gemini on one row to talk about only those; an empty message = a full check. Pehle / Ab is shown,
+"Purana wapas lao" undoes the last fix of a question, "Report" downloads all corrections as CSV. The chat is forgotten when the
+page is reloaded. The answer never changes; use Edit for that. Questions already in Supabase then need "Add again".
 
 ## Print / Download PDF
 The print page uses zero page margin, so Chrome prints no "localhost:5173" or date. If you still see them, turn off

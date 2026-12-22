@@ -89,3 +89,17 @@ export function safeSvg(s) {
 export const svgUrl = svg => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 // what to show for a question's figure: the approved clean version, else the original crop
 export const shownDiagram = row => (row?.diagram_svg ? svgUrl(row.diagram_svg) : row?.diagram || "");
+
+// An image chosen or pasted by the admin → a small data URL, longest side at most 1200 px (like the crops from a PDF)
+const MAX_SIDE = 1200;
+export async function imageToDataUrl(file) {
+  if (!/^image\/(png|jpeg|webp)$/.test(file?.type || "")) throw new Error("Sirf PNG, JPG ya WebP image chalegi.");
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { throw new Error("Ye image khul nahi rahi (file kharab hai)."); }
+  const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+  const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bmp, 0, 0, c.width, c.height); bmp.close?.();
+  const webp = c.toDataURL("image/webp", 0.85);
+  return webp.startsWith("data:image/webp") ? webp : c.toDataURL("image/jpeg", 0.9);
+}

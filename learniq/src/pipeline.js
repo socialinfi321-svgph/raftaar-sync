@@ -15,6 +15,10 @@
  *     If the blind solver's answer differs from the PDF, the question is solved again WITH the PDF answer given,
  *     and that explanation is used. The answer is never changed.
  *   - every question with a diagram goes to Review, as does any question failing a code check.
+ *   - second check (meta.proof, on by default): ONE call per 10 questions compares them with the page picture again and
+ *     returns small corrections {index, field, wrong, right}. applyCorrection() changes only that piece of text. A changed
+ *     number or formula in a question/option, or a doubt about the answer, goes to Review instead.
+ *   - known wrong words are corrected by code (words.js)
  *   - options printed twice ("Fe / Fe", or "Iron / लोहा" in the English field) are cleaned by code (fixRepeats).
  *
  * Progress is checkpointed per page in db.runs: a run stopped by the daily quota, a lost connection or a closed tab
@@ -25,18 +29,20 @@ import { callGemini, runPool, resetLimiter, stopAll, clearStop, limiterStats, li
 import { openPdf } from "./pdf.js";
 import { chapterName } from "./chapters.js";
 import { brokenHindi, brokenHindiIn, brokenHindiRow, cleanYear } from "./hindi.js";
+import { autoRules, fixWords } from "./words.js";
 import { fixMath, repairLost, mathProblem, withoutMath } from "./math.js";
 
 export const DEFAULT_MODEL = "gemini-2.5-flash";
 export const RETIRED_MODELS = ["gemini-2.5-pro"]; // closed to new API users
 const PAGE_TRIES = 3;    // first try + 2 retries for a failed page
-const SOLVE_BATCH = 20;
+const SOLVE_BATCH = 10;  // fewer questions per call = more care for each
+const PROOF_BATCH = 10;
 
 /* ------------------------------ fields ------------------------------ */
 export const SRC_FIELDS = ["question_text_en","question_text_hi","option_a_en","option_a_hi","option_b_en","option_b_hi","option_c_en","option_c_hi","option_d_en","option_d_hi"];
 const TEXT_FIELDS = [...SRC_FIELDS, "solution_short_en", "solution_short_hi"];
 const LANG_FIELDS = { en: SRC_FIELDS.filter(f => f.endsWith("_en")), hi: SRC_FIELDS.filter(f => f.endsWith("_hi")) };
-const lockedFor = lang => (lang === "both" ? SRC_FIELDS : LANG_FIELDS[lang] || LANG_FIELDS.en);
+export const lockedFor = lang => (lang === "both" ? SRC_FIELDS : LANG_FIELDS[lang] || LANG_FIELDS.en);
 const STR = { type: "STRING" }, INT = { type: "INTEGER" }, BOOL = { type: "BOOLEAN" }, BOX = { type: "ARRAY", items: INT };
 const obj = (properties, order) => ({ type: "OBJECT", properties, required: order, propertyOrdering: order });
 
@@ -61,28 +67,36 @@ const SOLVE_SCHEMA = obj({
 }, ["answers"]);
 
 /* ------------------------------ prompts ----------------------------- */
+const TERMS = "विद्युत, प्रेरण, प्रेरक, प्रेरकत्व, स्वप्रेरकत्व, अन्योन्य प्रेरकत्व, प्रेरकीय प्रतिघात, धारिता, धारितीय प्रतिघात, प्रतिबाधा, परिनालिका, कलांतर, प्रत्यावर्ती धारा, उच्चायी / अपचायी ट्रांसफॉर्मर, गैल्वेनोमीटर, एम्पियर, भँवर धारा, फेरे / फेरों, आवृत्ति, ऊर्जा, चुंबकीय फ्लक्स";
 const PAGE_RULES = `
-You read a scanned MCQ question bank for Indian exams (NEET / JEE / CBSE, NCERT style).
+You are a strict, expert data extractor and proofreader. You read a scanned MCQ question bank for Indian exams (BSEB / NEET / JEE / CBSE, NCERT style). The output goes straight to students: one wrong letter, matra, digit, sign or exam year is a failure. Accuracy comes before speed.
+
+WORK IN THIS ORDER, FOR EVERY QUESTION
+1. Read it slowly on the picture, letter by letter: never from memory and never guessed from what is usual in such questions.
+2. Write the fields.
+3. Compare every field with the picture again: each Hindi word, each number, sign, power, index, fraction and unit, the order of the options, the printed answer and the exam year. Correct what differs. Only then go to the next question. Do not get less careful towards the end of the page, and never skip a question.
+- Options are often wrong on purpose. Copy each one as printed (e.g. $\\frac{1}{2}L^2I$ stays so): never correct, complete or improve an option or a question.
 
 COPY WHAT IS PRINTED — NEVER TRANSLATE
 - The PDF prints each question in English AND Hindi. Copy the English into the _en fields and the Hindi into the _hi fields, each EXACTLY as printed. Never translate, rewrite or fill one language from the other. If a language is really not printed for a question, leave its fields "".
 - HINDI: read the letters you SEE on the page picture and write correct, complete Devanagari words: every matra, conjunct (संयुक्त अक्षर), anusvara ं, chandrabindu ँ, visarga ः, nukta and halant in its place. Never put a space inside a word ("धारा", not "धा रा"; "किसी", not "कि सी"), never repeat a syllable ("सुग्राहिता", not "सुग्रासुग्राहि ता"), and join a word that is split across two lines. Before you return, read every Hindi field again and compare it with the page: each word must be a real, correctly spelled Hindi or scientific word. Only the spelling is checked: never reword, shorten or translate, and never touch formulas, numbers, units or the order of the options.
+- Standard spellings of terms that are often misread: ${TERMS}. If the page clearly prints another accepted spelling (चुम्बक / चुंबक, कुण्डली / कुंडली), keep the page's.
 - printed_language: "both" if the question is printed in both languages, "en" if only in English, "hi" if only in Hindi.
 - An option printed as "English / Hindi" on one line: the English part goes only into _en, the Hindi part only into _hi. Never put both parts in one field and never write a part twice.
-- Copy EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). No markdown, no option labels like "(A)" or "1." inside option text.
+- Copy EXACTLY: every word, number, sign, unit and variable (r and n are different letters). Greek letters stay Greek (ρ rho is NOT p; Ω σ μ λ θ α Δ). No markdown, no option labels like "(A)", "(क)" or "1." inside option text, in English or in Hindi.
 - MATH: write every mathematical expression (fractions, roots, powers, indices, integrals, sums, limits, vectors, matrices, trigonometric/log expressions, formulas with Greek letters) as LaTeX INSIDE SINGLE DOLLAR SIGNS, e.g. $\\frac{3\\pi}{2}$, $\\sqrt{2gh}$, $2\\times10^{-3}$ m, $\\vec{F}=m\\vec{a}$, $\\int_0^1 x\\,dx$. Never write LaTeX without the $ signs, never use $$, \\( \\) or \\[ \\]. Words, plain numbers and units stay normal text outside the $ signs. The Hindi fields use the same formula as the English fields.
 - Chemistry stays Unicode text, never LaTeX: formulas and ions (SiO₂, Fe³⁺, SO₄²⁻) and equations or reactions, which are TEXT, never a figure (e.g. 2H₂ + O₂ → 2H₂O, N₂ + 3H₂ ⇌ 2NH₃).
 - Never write your own comments, reasoning or notes (such as "Wait, let's look") in any field.
 
 STRUCTURE
 - question_number: the printed number, e.g. "23". column: 1 = left or single column, 2 = right column. y: top of the question on a 0–1000 scale of its page.
-- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", running page headers or footers): text exactly as printed, its y, name_en and name_hi (ONLY the name of the chapter in English and in Hindi, without its number, the subject, class, board or words like "Objective Questions": "PHYSICS · 2. CURRENT ELECTRICITY" → "Current Electricity"; "" if that language is not printed).
+- chapter_headings: every chapter / unit heading printed on the page after which question numbering starts again (not "Exercise", a topic or section heading inside the chapter, running page headers or footers; if the question numbers simply go on, it is NOT a new chapter): text exactly as printed, its y, name_en and name_hi (ONLY the name of the chapter in English and in Hindi, without its number, the subject, class, board or words like "Objective Questions": "PHYSICS · 2. CURRENT ELECTRICITY" → "Current Electricity"; "" if that language is not printed).
 - chapter_heading (per question and per answer-key entry): the text of the chapter heading printed ABOVE it on this page, or "" if no chapter heading is printed above it on this page.
 - starts_with_continuation: true if the top of the first page only continues a question from the page before. Do not return that text as a question.
 - continues_on_next_page: true if the question or its options are cut off at the bottom of the page.
 - printed_answer: the answer printed with the question (A/B/C/D; convert 1/2/3/4 or a/b/c/d), else "".
 - answer_key: every entry of an answer-key table or list printed on the page (question number → A/B/C/D), else [].
-- exam_year: the exam name and year printed with THAT question (often in brackets at its start or end), copied as printed, e.g. "NEET 2019", "[AIPMT 2015]" → "AIPMT 2015", "CBSE 2020", "(2018)" → "2018", "JEE Main 2021, 2022". Only a tag printed with this question — never guess, never take it from another question, the page header or the file name. "" if no year is printed with it.
+- exam_year: the exam name and year printed with THAT question (often in brackets at its start or end), copied as printed, e.g. "NEET 2019", "[AIPMT 2015]" → "AIPMT 2015", "CBSE 2020", "(2018)" → "2018", "JEE Main 2021, 2022". Copy ALL years and the session letter: "[BSEB, 2016, 2019 (A)]" → "BSEB, 2016, 2019 (A)"; (A) and (C) are different sessions. Only a tag printed with this question — never guess, never take it from another question, the page header or the file name. "" if no year is printed with it.
 
 FIGURES
 - has_figure: true if the question has a figure, circuit, graph, structure or drawn table. figure_page: the page it is on (1 = first page given). figure_box: [ymin, xmin, ymax, xmax] on a 0–1000 scale of that page, around the figure only (not the question text); [] if none.
@@ -92,20 +106,62 @@ const EXPLAIN_SCHEMA = obj({
   answers: { type: "ARRAY", items: obj({ index: INT, solution_en: STR, solution_hi: STR }, ["index", "solution_en", "solution_hi"]) }
 }, ["answers"]);
 
-const EXPLANATION_STYLE = `solution_en: a short step-by-step explanation in English (2–4 short lines: the key formula or fact, the working, and why that option is right). solution_hi: the same explanation in natural NCERT Hindi (digits 0–9). Both are required. Write every mathematical expression as LaTeX inside single dollar signs (e.g. $\\frac{3\\pi}{2}$, $v=\\sqrt{2gh}$); chemistry formulas and reactions stay Unicode text (H₂O, 2H₂ + O₂ → 2H₂O).`;
+const EXPLANATION_STYLE = `solution_en: a short step-by-step explanation in English (2–4 short lines: the key formula or fact, the working, and why that option is right). solution_hi: the same explanation in natural NCERT Hindi (digits 0–9), every word correctly spelled and every sentence complete, with the standard terms (${TERMS}; inductive susceptance = प्रेरकीय प्रतिघात का व्युत्क्रम). Both are required. Check every step: signs, units, powers and the final number must really follow from the line before (a change is final minus initial: $\\Delta i=2-5=-3$ A). Write every mathematical expression as LaTeX inside single dollar signs (e.g. $\\frac{3\\pi}{2}$, $v=\\sqrt{2gh}$); chemistry formulas and reactions stay Unicode text (H₂O, 2H₂ + O₂ → 2H₂O).`;
 
 const SOLVE_RULES = `
 Solve each MCQ above yourself. You get only the question, its four options and, where given, its figure. Work it out from first principles (physics / chemistry / maths / biology) and only then choose.
 For each question return: index, answer (A/B/C/D), ${EXPLANATION_STYLE}`;
 
 const EXPLAIN_RULES = `
-Each MCQ above comes with correct_option: the answer from the official answer key printed in the book. It IS correct — never question or change it.
-Solve the question again carefully so that your working reaches exactly that option, and explain it.
+Each MCQ above comes with correct_option: the answer from the official answer key printed in the book. It stays the answer: never name another option as the answer.
+Solve the question again carefully and explain why that option is the answer. Every statement and every step must be true: NEVER invent a false rule, definition or calculation to reach it. If the option is only approximately right, its wording is not the exact definition, or another option is equivalent to it, give the correct science and say so in one short sentence, ending with the book's answer.
 For each question return: index, ${EXPLANATION_STYLE}`;
+
+/* ---- second check: every question is compared with its page picture again; Gemini returns only small corrections ---- */
+const PROOF_FIELDS = [...SRC_FIELDS, "exam_year", "solution_en", "solution_hi"];
+const PROOF_SCHEMA = obj({
+  corrections: { type: "ARRAY", items: obj({ index: INT, field: { type: "STRING", enum: PROOF_FIELDS }, wrong: STR, right: STR, reason: STR }, ["index", "field", "wrong", "right", "reason"]) },
+  doubts: { type: "ARRAY", items: obj({ index: INT, reason: STR }, ["index", "reason"]) }
+}, ["corrections", "doubts"]);
+const PROOF_RULES = `
+TASK: You are the strict final proofreader. The QUESTIONS above were copied from the page picture(s) by someone careless; the explanations (solution_en, solution_hi) were written by them and are not printed. Find every remaining mistake. Go through every index and every field, word by word.
+1. Question, options, exam_year: compare with the picture. Report each difference: a wrong or missing matra, letter, word, number, sign, power, index, unit, option label left inside an option, a wrong or incomplete exam year or session letter (${'"BSEB, 2016, 2019 (A)"'}; "" if none is printed with that question).
+   What is printed is right, even if an option is scientifically wrong: never correct the science, style or wording of a question or option.
+2. solution_en, solution_hi: report wrong science, a wrong sign, number or step, a false definition, a wrong Hindi term, a misspelled Hindi word, bad Hindi grammar, a broken sentence. correct_option is the book's answer and stays.
+Standard terms: ${TERMS}.
+Each correction: index, field, wrong = the SMALLEST piece with the mistake, copied character for character from the field as given above (with $ and LaTeX if it has them; "" only if the whole field is empty), right = what must stand in its place, reason (short). Keep formulas as LaTeX inside single $ signs. Never rewrite a whole field for style. Correct text gets no correction.
+doubts: a question where the picture prints another answer than correct_option, where correct_option is scientifically wrong or two options are equally right, or where something is unreadable. reason in simple Hinglish, one sentence. Otherwise [].`;
+const FIELD_LABEL = f => (f === "exam_year" ? "Exam year" : f.startsWith("solution") ? `Explanation (${f.endsWith("hi") ? "Hindi" : "English"})` : f.startsWith("question") ? `Question (${f.endsWith("hi") ? "Hindi" : "English"})` : `Option ${f[7].toUpperCase()} (${f.endsWith("hi") ? "Hindi" : "English"})`);
+// Applies one correction to the exact piece of text it names. Returns "done", "" (not usable) or a reason for Review.
+// A number or formula of the question itself is never changed here: you decide in Review.
+// trusted: the admin asked for the check and sees Pehle / Ab, so numbers and formulas may change too, a whole explanation may
+// be written new (wrong = ""), and a correction that could not be used is reported.
+export function applyCorrection(q, sol, c, trusted = false) {
+  const f = c.field, inSol = f === "solution_en" || f === "solution_hi", row = inSol ? sol : q;
+  if (!PROOF_FIELDS.includes(f) || !row) return "";
+  const cur = row[f] || "", wrong = clean(c.wrong), right = clean(c.right);
+  const no = trusted ? `${FIELD_LABEL(f)} ka ek sudhaar nahi laga, khud dekho: "${right.slice(0, 120)}"` : "";
+  if (wrong === right) return "";
+  if (CHATTER.test(right) || (wrong ? !cur.includes(wrong) : !!cur && !(trusted && inSol))) return no;
+  if (f.endsWith("_en") && HAS_DEV.test(right)) return no;
+  const times = wrong ? cur.split(wrong).length - 1 : 1;
+  if (times > 1 && wrong.length < 4) return `Jaanch: ${FIELD_LABEL(f)} mein kahin "${wrong}" ki jagah "${right.slice(0, 80)}" hona chahiye`; // unclear which one
+  let next = fixMath(wrong ? cur.split(wrong).join(right) : right);
+  if (f === "exam_year") { row[f] = cleanYear(next); return row[f] === cur ? "" : "done"; }
+  if (next === cur) return "";
+  if (!clean(next) || (mathProblem(next) && !mathProblem(cur)) || brokenHindi(next).length > brokenHindi(cur).length) return no;
+  if (!inSol && !trusted) {
+    const maths = s => (s.match(/\$[^$]*\$/g) || []).join("").replace(/\s+/g, "");
+    if (!wrong || numbersIn(next) !== numbersIn(cur) || maths(next) !== maths(cur) || Math.abs(right.length - wrong.length) > 40)
+      return `Jaanch: ${FIELD_LABEL(f)} mein "${(wrong || "khali").slice(0, 80)}" ki jagah PDF mein "${right.slice(0, 120)}" lag raha hai`;
+  }
+  row[f] = next;
+  return "done";
+}
 
 /* ------------------------------ helpers ----------------------------- */
 const DEV_DIGITS = "०१२३४५६७८९";
-const clean = s => String(s ?? "").normalize("NFC").replace(/[​﻿]/g, "").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
+export const clean = s => String(s ?? "").normalize("NFC").replace(/[​﻿]/g, "").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
 const qNum = q => { const m = String(q.question_number ?? "").match(/\d+/); return m ? parseInt(m[0], 10) : null; };
 const ABCD = s => { const m = String(s || "").toUpperCase().match(/[ABCD1-4]/); return m ? ("ABCD"["1234".indexOf(m[0])] || m[0]) : ""; };
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
@@ -133,6 +189,12 @@ const dedupeParts = s => {
   const seen = new Set();
   return parts.filter(p => { const k = normOpt(p) || p; if (seen.has(k)) return false; seen.add(k); return true; }).join(" / ");
 };
+// "(A) 5 V", "(A) (A) 5 V", "(क) 5 V" in option A → "5 V". Only its own label, so "(A) and (B)" in option D stays.
+const noLabel = (s, k) => {
+  if (typeof s !== "string") return s;
+  const out = s.replace(new RegExp(`^(?:\\s*\\((?:${k}|${{ a: "क", b: "ख", c: "ग", d: "घ" }[k]})\\)[\\s.:]*)+`, "i"), "");
+  return !out.trim() || /^(and|or|both|तथा|और|एवं|या|व)(\s|$)/i.test(out) ? s : out;
+};
 // "Fe / Fe" → "Fe". English field "Iron / लोहा" → "Iron" (and "लोहा" goes to an EMPTY Hindi field).
 // Hindi field "Iron / लोहा" with English "Iron" → "लोहा". Returns a new object.
 export function fixRepeats(row) {
@@ -140,7 +202,7 @@ export function fixRepeats(row) {
   for (const f of TEXT_FIELDS) if (typeof q[f] === "string") q[f] = fixMath(q[f]); // bare LaTeX gets its $ signs
   for (const k of ["a", "b", "c", "d"]) {
     const E = `option_${k}_en`, H = `option_${k}_hi`;
-    let en = dedupeParts(q[E]), hi = dedupeParts(q[H]);
+    let en = dedupeParts(noLabel(q[E], k)), hi = dedupeParts(noLabel(q[H], k));
     const ep = splitSlash(en);
     if (ep.length > 1 && ep.some(p => HAS_DEV.test(p)) && ep.some(p => !HAS_DEV.test(p))) {
       en = ep.filter(p => !HAS_DEV.test(p)).join(" / ");
@@ -198,7 +260,7 @@ function normalize(r, page, span = 1) {
 }
 
 // Checks that need no AI. Each one sends the question to Review.
-function codeChecks(q) {
+export function codeChecks(q) {
   const issues = [];
   const optsOf = l => ["a", "b", "c", "d"].map(k => normOpt(q[`option_${k}_${l}`]));
   if (!q.option_diagram) {
@@ -227,7 +289,10 @@ function codeChecks(q) {
   return issues;
 }
 
-const DIAGRAM_REASON = "Diagram wala question — diagram aur text check karke approve karo";
+export const NEEDS_DIAGRAM = "Diagram lagana baaki hai"; // JSON import: the question needs a figure that was not in the file
+export const BAD_IMAGE = "Diagram ki image kharab hai";
+export const noFigureYet = r => r === NEEDS_DIAGRAM || r === BAD_IMAGE; // a reason that ends when a figure is added
+export const DIAGRAM_REASON = "Diagram wala question — diagram aur text check karke approve karo";
 // Sets the answer (always the PDF's) and the explanation on q; returns the reasons it must stay in Review.
 function answerChecks(q, key, sol) {
   const issues = [];
@@ -241,6 +306,44 @@ function answerChecks(q, key, sol) {
   const solMath = [q.solution_short_en, q.solution_short_hi].map(mathProblem).filter(Boolean);
   if (solMath.length) issues.push(`Explanation mein formula theek nahi (${solMath.join("; ")})`);
   return issues;
+}
+
+// options that are pictures: their empty texts become "Figure (A)" / "चित्र (A)" …
+export function nameOptionFigures(q, always = !!q.option_diagram) {
+  if (always) ["a", "b", "c", "d"].forEach(k => { const L = k.toUpperCase(); q[`option_${k}_en`] ||= `Figure (${L})`; q[`option_${k}_hi`] ||= `चित्र (${L})`; });
+  return q;
+}
+
+// one Gemini call; a model this key cannot use stops the run (choose another model, then Resume)
+const askWith = ({ key, model }) => async (parts, schema, thinking = "low", temperature = 0.1) => {
+  try { return await callGemini({ key, model, parts, schema, thinking, temperature }); }
+  catch (err) {
+    if (!err.fatal && (err.status === 404 || /no longer available|not found|not supported|limit: 0\b/i.test(err.message)))
+      throw new FatalError(`Model "${model}" is key par available nahi (${short(err)}). Settings mein doosra model likho aur Resume karo.`, "model");
+    throw err;
+  }
+};
+// Blind solve: question + options + figure only, never the printed answer or explanation. Sets q.ai = { answer, solution_en, solution_hi }.
+export async function blindSolve(list, { key, model = DEFAULT_MODEL, log = () => {}, label = "", onBatch = () => {} }) {
+  const ask = askWith({ key, model });
+  let done = 0;
+  for (const batch of chunksOf(list, SOLVE_BATCH)) {
+    const payload = batch.map((q, i) => ({ index: i, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q) }));
+    const figs = batch.flatMap((q, i) => [
+      ...(q.diagram ? [{ text: `FIGURE for index ${i}:` }, imgPart(q.diagram)] : []),
+      ...(q.option_diagram ? [{ text: `OPTION FIGURES (A)–(D) for index ${i}:` }, imgPart(q.option_diagram)] : [])
+    ]);
+    let r = null;
+    for (let t = 1; t <= 2 && !r; t++) {
+      try { r = await ask([{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: SOLVE_RULES }], SOLVE_SCHEMA, "low"); }
+      catch (err) { if (err.fatal) throw err; log(`Solve fail (${label}, try ${t}): ${short(err)}`); }
+    }
+    (r?.answers || []).forEach(a => {
+      const q = batch[Number(a.index)], ans = ABCD(a.answer);
+      if (q && ans) q.ai = { answer: ans, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
+    });
+    done += batch.length; onBatch(done);
+  }
 }
 
 /* ================================ PIPELINE ================================ */
@@ -298,43 +401,18 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
   const hint = meta.subject ? `Subject: ${meta.subject}.` : "";
   state.pages ||= [];
 
-  // one Gemini call; a model this key cannot use stops the run (choose another model, then Resume)
-  const ask = async (parts, schema, thinking = "off", temperature = 0.1) => {
-    try { return await callGemini({ key, model, parts, schema, thinking, temperature }); }
-    catch (err) {
-      if (!err.fatal && (err.status === 404 || /no longer available|not found|not supported|limit: 0\b/i.test(err.message)))
-        throw new FatalError(`Model "${model}" is key par available nahi (${short(err)}). Settings mein doosra model likho aur Resume karo.`, "model");
-      throw err;
-    }
-  };
+  const ask = askWith({ key, model });
   const cropFigures = async q => {
     const at = async (page, box) => { try { return await pdf.crop(page, box); } catch (err) { log(`Q${q.question_number}: crop fail (${short(err)})`); return ""; } };
     if (q.has_figure) q.diagram = await at(q.figure_page, q.figure_box);
     if (q.options_are_figures) {
       q.option_diagram = await at(q.figure_page, q.options_box);
-      ["a", "b", "c", "d"].forEach(k => { const L = k.toUpperCase(); q[`option_${k}_en`] ||= `Figure (${L})`; q[`option_${k}_hi`] ||= `चित्र (${L})`; });
+      nameOptionFigures(q, true);
     }
   };
 
   /* ---- solve: question + options + figure only; never the PDF or its answer key ---- */
-  const solve = async (list, label) => {
-    for (const batch of chunksOf(list, SOLVE_BATCH)) {
-      const payload = batch.map((q, i) => ({ index: i, has_figure: !!(q.diagram || q.option_diagram), ...sourceView(q) }));
-      const figs = batch.flatMap((q, i) => [
-        ...(q.diagram ? [{ text: `FIGURE for index ${i}:` }, imgPart(q.diagram)] : []),
-        ...(q.option_diagram ? [{ text: `OPTION FIGURES (A)–(D) for index ${i}:` }, imgPart(q.option_diagram)] : [])
-      ]);
-      let r = null;
-      for (let t = 1; t <= 2 && !r; t++) {
-        try { r = await ask([{ text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, ...figs, { text: SOLVE_RULES }], SOLVE_SCHEMA, "low"); }
-        catch (err) { if (err.fatal) throw err; log(`Solve fail (${label}, try ${t}): ${short(err)}`); }
-      }
-      (r?.answers || []).forEach(a => {
-        const q = batch[Number(a.index)], ans = ABCD(a.answer);
-        if (q && ans) q.ai = { answer: ans, solution_en: clean(a.solution_en), solution_hi: clean(a.solution_hi) };
-      });
-    }
-  };
+  const solve = (list, label) => blindSolve(list, { key, model, log, label });
 
   /* ---- explain: the solver disagreed with the PDF (or gave nothing). Solve again WITH the PDF answer given;
          the answer stays the PDF's, Gemini only writes the explanation (English + Hindi) ---- */
@@ -437,6 +515,20 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     st.keys.forEach(k => { const c = pick(k.chapter_heading); if (!c.keys.has(k.n)) c.keys.set(k.n, k.answer); });
     if (st.headings.length) current = chapterFor(st.headings[st.headings.length - 1].text, st.headings);
   });
+  /* ---- a heading after which the numbers simply go on (Q49 → Q50) is a topic inside the chapter, not a new chapter ---- */
+  {
+    const moved = new Map(); let prev = null, last = 0;
+    for (const q of [...all].sort((a, b) => a.page - b.page || a.column - b.column || a.y - b.y)) {
+      const n = qNum(q), from = q.chapter;
+      if (prev && q.chapter !== prev && n != null && n > 1 && last > 0 && n > last && n <= last + 3) {
+        // pages before the first heading only had the file's name: they take the heading's name
+        if (prev === normChapter(fallbackName) && !meta.chapterEn) { all.forEach(x => { if (x.chapter === prev) x.chapter = from; }); moved.set(prev, from); }
+        else { q.chapter = prev; if (!moved.has(from)) { moved.set(from, prev); log(`"${chapters.get(from).name_en}" ko naya chapter nahi maana: question number Q${last} ke baad Q${n} chal raha hai.`); } }
+      } else if (prev && moved.get(q.chapter) === prev && n != null && n >= last) q.chapter = prev;
+      prev = q.chapter; if (n != null) last = n;
+    }
+    moved.forEach((to, from) => { if (!all.some(q => q.chapter === from)) chapters.get(from).keys.forEach((a, n) => { const k = chapters.get(to).keys; if (!k.has(n)) k.set(n, a); }); });
+  }
   // answer keys that landed on a chapter without questions: if there is only one chapter, they belong to it
   const withQs = () => [...chapters.values()].filter(c => all.some(q => q.chapter === c.key));
   if (withQs().length === 1) { const only = withQs()[0]; chapters.forEach(c => { if (c !== only) c.keys.forEach((a, n) => { if (!only.keys.has(n)) only.keys.set(n, a); }); }); }
@@ -509,13 +601,53 @@ async function pipelineBody({ file, runId, key, model, log, progress, state, sav
     await explain(redo, q => keyOf(q).key);
     await saver.now();
   }
+  const solOf = q => { const { key } = keyOf(q); return q.ai && q.ai.answer === key ? q.ai : q.explained?.answer === key ? q.explained : null; };
+
+  /* ---- second check: compare with the page picture again, small corrections only ---- */
+  if (meta.proof !== false) {
+    const jobs = [];
+    const byPage = new Map();
+    merged.filter(q => !q.proofed).forEach(q => { if (!byPage.has(q.page)) byPage.set(q.page, []); byPage.get(q.page).push(q); });
+    byPage.forEach((list, p) => chunksOf(list, PROOF_BATCH).forEach(qs => jobs.push({ p, qs })));
+    let done = 0, count = 0;
+    const show = () => progress({ label: "Doosri jaanch: PDF se shabd-shabd mila rahe hain…", done, total: jobs.length });
+    if (jobs.length) { log(`Doosri jaanch shuru: ${jobs.length} calls…`); show(); }
+    await runPool(jobs, limits().maxInFlight, async ({ p, qs }) => {
+      const payload = qs.map((q, i) => {
+        const sol = solOf(q);
+        if (sol) { sol.solution_en = fixMath(sol.solution_en || ""); sol.solution_hi = fixMath(sol.solution_hi || ""); }
+        return { index: i, question_number: q.question_number, ...Object.fromEntries(SRC_FIELDS.map(f => [f, q[f] || ""])), exam_year: q.exam_year || "", correct_option: keyOf(q).key, solution_en: sol?.solution_en || "", solution_hi: sol?.solution_hi || "" };
+      });
+      const span = qs.some(q => q.joined) && p + 1 < pageCount ? 2 : 1;
+      let r = null;
+      for (let t = 1; t <= 2 && !r; t++) {
+        try { r = await ask([{ text: `PAGE ${p + 1}${span === 2 ? ` and ${p + 2}` : ""}:` }, ...(await pageParts(pdf, p, p + span)), { text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}` }, { text: PROOF_RULES }], PROOF_SCHEMA, "high"); }
+        catch (err) { if (err.fatal) throw err; log(`Page ${p + 1}: doosri jaanch fail (try ${t}): ${short(err)}`); }
+      }
+      qs.forEach(q => { q.proofed = true; q.proof = r ? [] : ["Doosri jaanch nahi ho payi, PDF se khud mila lo"]; });
+      for (const c of r?.corrections || []) {
+        const q = qs[Number(c.index)]; if (!q) continue;
+        const res = applyCorrection(q, solOf(q), c);
+        if (res === "done") count++; else if (res) q.proof.push(res);
+      }
+      for (const d of r?.doubts || []) { const q = qs[Number(d.index)]; if (q && clean(d.reason)) q.proof.push(`Jaanch mein shak: ${clean(d.reason).slice(0, 240)}`); }
+      done++; show(); saver.soon();
+    });
+    if (jobs.length) log(`Doosri jaanch: ${count} galtiyan theek ki, ${merged.filter(q => q.proof?.length).length} questions Review mein bheje.`);
+    await saver.now();
+  }
+
+  const words = await autoRules(); // known wrong words, by code
   for (const q of merged) {
+    Object.assign(q, fixRepeats(q));
+    SRC_FIELDS.forEach(f => { q[f] = fixWords(q[f], words); });
+    const s = solOf(q);
+    if (s) { s.solution_en = fixWords(fixMath(s.solution_en || ""), words); s.solution_hi = fixWords(fixMath(s.solution_hi || ""), words); }
     const { fromTable, key } = keyOf(q);
-    const issues = codeChecks(q);
+    const issues = [...codeChecks(q), ...(q.proof || [])];
     if (q.contFail) issues.push(q.contFail);
     if (q.printed_answer && fromTable && q.printed_answer !== fromTable) issues.push(`PDF mein do alag answer: question ke saath ${q.printed_answer}, answer key mein ${fromTable}`);
-    const sol = q.ai && q.ai.answer === key ? q.ai : q.explained?.answer === key ? q.explained : null;
-    issues.push(...answerChecks(q, key, sol));
+    issues.push(...answerChecks(q, key, s));
     q.key = key; q.issues = issues;
   }
 
@@ -640,14 +772,16 @@ export async function fixSaved({ id, key, model = DEFAULT_MODEL, instruction = "
   if (changed.length) await db.questions.update(id, { ...patch, gemini_before: before });
   return { changed, before, after: patch, reasons: reasons.filter(r => r !== DIAGRAM_REASON) };
 }
-// The admin's message → which saved questions it means and what to fix in each: { items: [{ id, instruction }], message }.
-// message = what could not be matched (e.g. the number exists in two chapters). Only finds; changes nothing.
-const FIND_SCHEMA = obj({ items: { type: "ARRAY", items: obj({ id: INT, instruction: STR }, ["id", "instruction"]) }, message: STR }, ["items", "message"]);
+// The chat: the admin's message (and what was said before) → which saved questions it means, what to fix in each, and a reply:
+// { items: [{ id, instruction }], message }. Only finds and answers; changes nothing. ids: only these questions are open.
+const FIND_SCHEMA = obj({ items: { type: "ARRAY", items: obj({ id: INT, instruction: STR }, ["id", "instruction"]) }, whole_chapters: { type: "ARRAY", items: STR }, message: STR }, ["items", "whole_chapters", "message"]);
+export const MAX_ASK = 30000; // characters in one message
+const talk = history => history.slice(-8).map(t => `${t.role === "admin" ? "ADMIN" : "YOU"}: ${String(t.text || "").slice(0, t.role === "admin" ? 12000 : 3000)}`).join("\n\n");
 const FIND_BATCH = 150;
-export async function findQuestions({ text, key, model = DEFAULT_MODEL }) {
-  const ask = clean(text).slice(0, 3000);
-  const rows = (await db.questions.toArray()).sort((a, b) => (a.import_id ?? 0) - (b.import_id ?? 0) || (a.seq ?? a.id) - (b.seq ?? b.id));
-  const withSolution = ABOUT_EXPLANATION.test(ask);
+export async function findQuestions({ text, history = [], ids = [], key, model = DEFAULT_MODEL }) {
+  const ask = clean(text).slice(0, MAX_ASK), before = talk(history);
+  const rows = (await db.questions.toArray()).filter(q => !ids.length || ids.includes(q.id)).sort((a, b) => (a.import_id ?? 0) - (b.import_id ?? 0) || (a.seq ?? a.id) - (b.seq ?? b.id));
+  const withSolution = ABOUT_EXPLANATION.test(ask) && ask.length < 3000; // in a long list the numbers are named
   const view = q => ({ id: q.id, n: q.question_number || "", chapter: q.chapter_name_en || "", subject: q.subject || "", en: q.question_text_en || "", hi: q.question_text_hi || "",
     options_en: ["a", "b", "c", "d"].map(k => q[`option_${k}_en`] || "").join(" | "), options_hi: ["a", "b", "c", "d"].map(k => q[`option_${k}_hi`] || "").join(" | "),
     exam_year: q.exam_year || "", has_diagram: !!(q.diagram || q.option_diagram), ...(withSolution ? { explanation_en: q.solution_short_en || "", explanation_hi: q.solution_short_hi || "" } : {}) });
@@ -657,23 +791,92 @@ export async function findQuestions({ text, key, model = DEFAULT_MODEL }) {
   rows.forEach(q => { const n = String(q.question_number || ""); if (!n) return; if (!places.has(n)) places.set(n, new Set()); places.get(n).add(q.chapter_name_en || ""); });
   const repeated = [...places].filter(([, c]) => c.size > 1).map(([n]) => n);
   const chapters = [...new Set(rows.map(q => q.chapter_name_en).filter(Boolean))];
-  const found = new Map(), messages = [];
+  const found = new Map(), messages = [], whole = new Set();
   for (const batch of batches) {
     const r = await callGemini({ key, model, schema: FIND_SCHEMA, thinking: "low", parts: [
       { text: `SAVED QUESTIONS (JSON)${batches.length > 1 ? " — one part of the whole list" : ""}:\n${JSON.stringify(batch.map(view))}` },
-      { text: `\nALL CHAPTERS: ${JSON.stringify(chapters)}\nNUMBERS USED IN MORE THAN ONE CHAPTER: ${JSON.stringify(repeated)}\n\nADMIN MESSAGE (Hindi, English or Hinglish): """${ask}"""
+      { text: `\nALL CHAPTERS: ${JSON.stringify(chapters)}\nNUMBERS USED IN MORE THAN ONE CHAPTER: ${JSON.stringify(repeated)}${ids.length ? "\nONLY THESE QUESTIONS ARE OPEN: a message that names no question means all of them." : ""}${before ? `\n\nCONVERSATION SO FAR:\n${before}` : ""}\n\nNEW ADMIN MESSAGE (Hindi, English or Hinglish): """${ask}"""
 
-TASK: Find which of the saved questions the admin means, and what is to be corrected in each one. Do not correct anything yourself.
+TASK: You are the admin's helper in a chat about these saved questions. Find which questions the NEW message means, and what is to be corrected in each one. Do not correct anything yourself: the next step does that with the PDF page.
+- A follow-up ("ye abhi bhi galat hai", "Hindi mein bhi karo", "baaki bhi") refers to the conversation: work out which questions it means. Do not repeat work that is already done.
+- If the message only asks something, return no items and answer it in message.
+- whole_chapters: names from ALL CHAPTERS (exactly as written there) if the admin wants EVERY question of that chapter checked (e.g. "Optics ke sab questions check karo", or general rules for the whole extracted PDF of that chapter); all names if every saved question is meant; else []. Then put in items only the questions the message says something special about.
 - A question number in the message ("Q5", "5 number", "5 aur 12", "10 se 15") is n, the number printed in the PDF. It is the id only if the admin says "id".
 - The admin may also describe a question by its words or topic, by chapter, or by a kind of mistake ("jinme Hindi tooti hai", "jiska formula galat hai"): then return every question that really fits.
 - If a number is in the list of numbers used in more than one chapter and the message (or an earlier part of it) does not tell the chapter, do NOT return it; ask in message which chapter is meant.
-- items.instruction: what the admin wants corrected in THAT question, in the admin's own words, without the parts about other questions; "" if the admin only wants it checked.
-- message: short Hinglish (Roman letters) note only if something was unclear; else "".${batches.length > 1 ? " Do not mention a question that is simply not in this part of the list." : " Also name the questions that were not found."}
+- items.instruction: what the admin wants corrected in THAT question, complete enough to be understood without the conversation, with every value and formula the admin gave for it, without the parts about other questions; "" if the admin only wants it checked.
+- The answer (correct_option) can never be changed here and only ONE can be saved. If the admin wants another or two answers, say in message, with the question numbers, that it must be done with Edit.
+- message: your short, friendly reply in Hinglish (Roman letters): the answer to a question, or what was unclear. Never say that something is already corrected. "" if there is nothing to say.${batches.length > 1 ? " Do not mention a question that is simply not in this part of the list." : " Also name the questions that were not found."}
 - Return nothing that the message does not ask for.` }] });
     for (const it of r?.items || []) { const id = Number(it.id); if (batch.some(q => q.id === id) && !found.has(id)) found.set(id, clean(it.instruction)); }
+    (r?.whole_chapters || []).forEach(c => whole.add(normChapter(c)));
     if (clean(r?.message) && !messages.includes(clean(r.message))) messages.push(clean(r.message));
   }
+  rows.forEach(q => { if (!found.has(q.id) && whole.has(normChapter(q.chapter_name_en))) found.set(q.id, ""); });
   return { items: rows.filter(q => found.has(q.id)).map(q => ({ id: q.id, instruction: found.get(q.id) })), message: messages.join(" ") };
+}
+/* ---- corrects the found questions, several of one page in ONE call. Gemini returns only corrections (as in the second check);
+ * applyCorrection() puts them in. The old values stay in gemini_before (undoSaved). onOne(id, result) after each question. ---- */
+const EDIT_BATCH = 6;
+const EDIT_RULES = `
+TASK: You are an expert Class 12 teacher, bilingual proofreader and strict quality checker. Correct the QUESTIONS above for the admin.
+- "instruction" of a question is what the admin wants in it: do it completely. "" = check the whole question against the page and the admin's general rules.
+- ADMIN MESSAGE may also contain rules for all questions (wording, spelling lists, terms, style of the explanation): follow them in every question given here. Ignore what it says about other questions, about counting questions, about the output format and about reports.
+- Question, options, exam_year: compare with the page picture. What is printed is right; never improve the wording, never "correct" an option that is wrong on purpose. A value or formula the admin gives explicitly wins.
+- solution_en, solution_hi (not printed in the PDF): solve the question yourself first. Science, signs, units, steps and the final number must be right and the same in both languages; short, complete sentences; no thinking aloud.
+- Remove letters of other scripts (Telugu, Arabic, Urdu …) and broken Hindi. Standard terms: ${TERMS}.
+- Correct text stays exactly as it is.
+corrections: index, field, wrong = the SMALLEST piece with the mistake, copied character for character from the field as given above (with $ and LaTeX), right = what must stand in its place, reason (short). Only for solution_en / solution_hi you may give wrong = "" and the complete new explanation in right, if most of it must change or the admin wants it written differently. Formulas are LaTeX inside single $ signs.
+doubts: index and one short Hinglish sentence, if: correct_option looks wrong, or two options are right (it cannot be changed here), the picture does not agree with what the admin wrote, or something is unreadable.`;
+async function editGroups(items) {
+  const groups = new Map(), alone = [];
+  for (const it of items) {
+    const q = await db.questions.get(it.id); if (!q) continue;
+    if (ABOUT_FIGURE.test(it.instruction || "") && /crop|dobara|theek|thik|sahi|fix|kharab|galat/i.test(it.instruction) && (q.diagram || q.option_diagram || /crop/i.test(it.instruction))) { alone.push(it); continue; } // the figure is cropped again: fixSaved
+    const k = `${q.import_id || 0}:${q.page || 0}`;
+    if (!groups.has(k)) groups.set(k, []); groups.get(k).push(it);
+  }
+  return { alone, groups: [...groups.values()].flatMap(g => chunksOf(g, EDIT_BATCH)) };
+}
+export const countCalls = async items => { const { alone, groups } = await editGroups(items); return alone.length * 2 + groups.length; };
+export async function fixSavedMany({ items, text, history = [], key, model = DEFAULT_MODEL, onOne = () => {} }) {
+  const { alone, groups } = await editGroups(items), words = await autoRules(), pdfs = new Map();
+  const pdfOf = id => { if (!pdfs.has(id)) pdfs.set(id, (async () => { const im = id && await db.imports.get(id); return im?.file_blob ? openPdf(new Uint8Array(await new Blob([im.file_blob]).arrayBuffer())) : null; })().catch(() => null)); return pdfs.get(id); };
+  const before = talk(history.filter(t => t.role === "admin").slice(-3));
+  const group = async list => {
+    list.forEach(it => onOne(it.id, { busy: true }));
+    const rows = await Promise.all(list.map(it => db.questions.get(it.id))), first = rows.find(Boolean); if (!first) return;
+    const pdf = await pdfOf(first.import_id), p = (Number(first.page) || 0) - 1, hasPage = !!pdf && p >= 0 && p < pdf.pageCount;
+    const payload = rows.map((q, i) => q && ({ index: i, question_number: q.question_number || "", instruction: list[i].instruction || "", ...Object.fromEntries(SRC_FIELDS.map(f => [f, q[f] || ""])), exam_year: q.exam_year || "",
+      correct_option: q.correct_option || "", solution_en: q.solution_short_en || "", solution_hi: q.solution_short_hi || "" })).filter(Boolean);
+    const figs = rows.flatMap((q, i) => (q?.diagram ? [{ text: `FIGURE for index ${i}:` }, imgPart(q.diagram)] : []));
+    const pages = hasPage ? [{ text: `PAGE ${p + 1}${p + 1 < pdf.pageCount ? ` and ${p + 2} (a question may continue there)` : ""}:` }, ...(await pageParts(pdf, p, Math.min(p + 2, pdf.pageCount)))] : [{ text: "No page picture is available: correct only what is clearly wrong or what the admin asks." }];
+    let r;
+    try {
+      r = await callGemini({ key, model, schema: PROOF_SCHEMA, thinking: "high", parts: [...pages, ...figs, { text: `QUESTIONS (JSON):\n${JSON.stringify(payload)}\n\n${before ? `EARLIER MESSAGES:\n${before}\n\n` : ""}ADMIN MESSAGE: """${clean(text).slice(0, MAX_ASK)}"""` }, { text: EDIT_RULES }] });
+    } catch (err) { list.forEach(it => onOne(it.id, { error: String(err.message).slice(0, 200) })); if (err.fatal) throw err; return; }
+    for (let i = 0; i < list.length; i++) {
+      const cur = await db.questions.get(list[i].id); if (!cur) { onOne(list[i].id, { error: "Ye question ab Question Bank mein nahi hai." }); continue; }
+      const q = { ...cur }, sol = { solution_en: cur.solution_short_en || "", solution_hi: cur.solution_short_hi || "" }, reasons = [];
+      for (const c of (r.corrections || []).filter(c => Number(c.index) === i)) { const res = applyCorrection(q, sol, c, true); if (res && res !== "done") reasons.push(res); }
+      (r.doubts || []).filter(d => Number(d.index) === i && clean(d.reason)).forEach(d => reasons.push(clean(d.reason).slice(0, 300)));
+      if (!hasPage) reasons.push("Is question ki PDF save nahi hai, isliye page se milaya nahi gaya");
+      q.solution_short_en = sol.solution_en; q.solution_short_hi = sol.solution_hi;
+      const patch = {}, old = {};
+      for (const f of [...TEXT_FIELDS, "exam_year"]) {
+        const v = f === "exam_year" ? q[f] ?? "" : fixWords(q[f] ?? "", words);
+        if (v !== (cur[f] ?? "")) { patch[f] = v; old[f] = cur[f] ?? ""; }
+      }
+      const changed = Object.keys(patch);
+      if (changed.length) await db.questions.update(cur.id, { ...patch, gemini_before: old });
+      onOne(cur.id, { changed, before: old, after: patch, reasons });
+    }
+  };
+  await runPool([...groups.map(g => () => group(g)), ...alone.map(it => async () => {
+    onOne(it.id, { busy: true });
+    try { onOne(it.id, await fixSaved({ id: it.id, key, model, instruction: it.instruction })); }
+    catch (err) { onOne(it.id, { error: String(err.message).slice(0, 200) }); if (err.fatal) throw err; }
+  })], 2, job => job());
 }
 export async function undoSaved(id) {
   const q = await db.questions.get(id);
@@ -682,7 +885,7 @@ export async function undoSaved(id) {
 
 // The work itself, for a held item or a saved question (saved: true). Writes nothing.
 async function rework({ item, key, model, instruction, saved = false }) {
-  const ask = clean(instruction).slice(0, 1000);
+  const ask = clean(instruction).slice(0, MAX_ASK);
   const d = item.data;
   const q = { ...d, page: Math.max(0, (Number(d.page) || 1) - 1), printed_lang: d.printed_lang || "both", diagram: d.diagram || "", option_diagram: d.option_diagram || "",
     has_figure: !!d.diagram, options_are_figures: !!d.option_diagram };
@@ -752,9 +955,11 @@ async function rework({ item, key, model, instruction, saved = false }) {
       notes.push("Gemini ne nayi explanation nahi di (purani rakhi)");
     }
   }
-  const fixed = fixRepeats(q);
+  const fixed = fixRepeats(q), words = await autoRules();
+  SRC_FIELDS.forEach(f => { fixed[f] = fixWords(fixed[f], words); });
+  if (sol) { sol.solution_en = fixWords(fixMath(sol.solution_en), words); sol.solution_hi = fixWords(fixMath(sol.solution_hi), words); }
   const reasons = [...codeChecks(fixed), ...answerChecks(fixed, answer, sol), ...notes,
-    ...(item.reasons || []).filter(r => /do alag answer/.test(r))]; // a conflict inside the PDF stays for you to decide
+    ...(item.reasons || []).filter(r => /do alag answer|^Jaanch mein shak|^JSON ka answer|^Answer check nahi hua|pehle se local database|JSON file mein do baar/.test(r) || (noFigureYet(r) && !(fixed.diagram || fixed.option_diagram)))]; // a conflict inside the PDF stays for you to decide
   const data = { ...d };
   [...TEXT_FIELDS, "exam_year", "correct_option", "printed_lang", "diagram", "option_diagram"].forEach(f => { data[f] = fixed[f] ?? data[f]; });
   if (data.diagram !== d.diagram) { data.diagram_svg = ""; data.diagram_spec = ""; }
@@ -820,7 +1025,10 @@ export async function repairSaved({ chapters = false } = {}) {
     const n = chapterName(row.chapter_name_en, row.chapter_name_hi);
     return n.name_en && (n.name_en !== row.chapter_name_en || n.name_hi !== row.chapter_name_hi) ? { chapter_name_en: n.name_en, chapter_name_hi: n.name_hi } : {};
   };
-  const patchOf = row => Object.fromEntries(TEXT_FIELDS.filter(f => typeof row[f] === "string" && repairLost(row[f]) !== row[f]).map(f => [f, fixMath(row[f])]));
+  const patchOf = row => ({
+    ...Object.fromEntries(["a", "b", "c", "d"].flatMap(k => ["en", "hi"].map(l => [`option_${k}_${l}`, noLabel(row[`option_${k}_${l}`], k)])).filter(([f, v]) => v !== row[f])), // "(A) …" inside option A
+    ...Object.fromEntries(TEXT_FIELDS.filter(f => typeof row[f] === "string" && repairLost(row[f]) !== row[f]).map(f => [f, fixMath(/^option/.test(f) ? noLabel(row[f], f[7]) : row[f])]))
+  });
   const yearOf = row => (row.exam_year && cleanYear(row.exam_year) !== row.exam_year ? { exam_year: cleanYear(row.exam_year) } : {}); // "BSEB, 2025 (A"
   let n = 0;
   for (const q of await db.questions.toArray()) {
