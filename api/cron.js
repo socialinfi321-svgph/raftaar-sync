@@ -1,5 +1,5 @@
 // Scheduled jobs. Supabase pg_cron calls them (supabase/cron.sql), all times IST:
-//   ?mode=new    every hour           newest 50 videos of every channel
+//   ?mode=new    every hour           only videos that are on the channel but not in Supabase yet
 //   ?mode=night  00:00 every night    newest 100 + 100 longest-waiting videos, subscribers, views, likes
 //   (no mode)    00:30-05:25, 5 min   full sync of channels not fully synced for a week, then cleanup
 // Vercel's own daily cron (vercel.json) also runs the full sync once a day as a backup.
@@ -18,7 +18,7 @@ export default async function handler(req, res) {
   const mode = req.query?.mode;
   if (mode === 'new' || mode === 'night') {
     try {
-      const r = await quickRefreshAll(mode === 'new' ? { latest: 50, oldest: 0 } : { latest: 100, oldest: 100 });
+      const r = await quickRefreshAll(mode === 'new' ? { latest: 50, oldest: 0, onlyNew: true } : { latest: 100, oldest: 100 });
       return res.status(200).json({ ok: r.failed === 0, mode, ...r });
     } catch (e) {
       return res.status(500).json({ ok: false, mode, error: e.message });

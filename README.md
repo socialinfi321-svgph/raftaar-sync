@@ -16,7 +16,7 @@ This repo holds two separate apps that share one Supabase project.
 
 | When | What |
 |---|---|
-| Every hour at :10 | Newest 50 videos of every channel |
+| Every hour at :10 | Only new videos: on the channel but not in Supabase yet |
 | 00:00 daily | Newest 100 + 100 longest-waiting videos, subscribers, views, likes |
 | 00:30-05:25, every 5 min | Full sync of channels not fully synced for about a week |
 
