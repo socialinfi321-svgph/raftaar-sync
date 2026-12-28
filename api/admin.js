@@ -1,6 +1,6 @@
 // Admin API used by the page (index.html). Every request needs the ADMIN_PASSWORD.
 import crypto from 'node:crypto';
-import { makeCtx, syncChannelChunk, listChannelRows, setChannelStatus, saveChunkState, sbWrite, csv, normHandle, validHandle, SyncError } from '../lib/core.js';
+import { makeCtx, syncChannelChunk, listChannelRows, setChannelStatus, saveChunkState, sbWrite, csv, normHandle, validHandle, SyncError, quickRefreshAll, listChannelHealth } from '../lib/core.js';
 
 const sha = (s) => crypto.createHash('sha256').update(String(s ?? '')).digest();
 
@@ -32,7 +32,13 @@ export default async function handler(req, res) {
     const ctx = makeCtx();
 
     if (body.action === 'list') {
-      return res.status(200).json({ ok: true, channels: await listChannelRows(ctx) });
+      const [rows, health] = await Promise.all([listChannelRows(ctx), listChannelHealth(ctx).catch(() => ({}))]);
+      return res.status(200).json({ ok: true, channels: rows.map((r) => ({ ...r, ...health[r.handle.toLowerCase()] })) });
+    }
+
+    if (body.action === 'refresh_new') {
+      const r = await quickRefreshAll({ latest: 50, oldest: 0 });
+      return res.status(200).json({ ok: true, ...r });
     }
 
     if (body.action === 'add') {

@@ -1,14 +1,28 @@
-// Daily cron (set in vercel.json). Continues unfinished channels, refreshes channels not fully synced for
-// 7+ days, and deletes videos not refreshed for 30 days (YouTube 30-day rule).
-import { makeCtx, syncChannelChunk, listChannelRows, saveChunkState, setChannelStatus, csv, deleteStaleVideos } from '../lib/core.js';
+// Scheduled jobs. Supabase pg_cron calls them (supabase/cron.sql), all times IST:
+//   ?mode=new    every hour           newest 50 videos of every channel
+//   ?mode=night  00:00 every night    newest 100 + 100 longest-waiting videos, subscribers, views, likes
+//   (no mode)    00:30-05:25, 5 min   full sync of channels not fully synced for a week, then cleanup
+// Vercel's own daily cron (vercel.json) also runs the full sync once a day as a backup.
+import { makeCtx, syncChannelChunk, listChannelRows, saveChunkState, setChannelStatus, csv, deleteStaleVideos, quickRefreshAll, cronTokenOk } from '../lib/core.js';
 
-const REFRESH_AFTER_DAYS = 7;
+const REFRESH_AFTER_DAYS = 6.5; // a bit under 7, so a channel is due again on the same night next week
 const TIME_LIMIT_MS = 15000; // start another chunk only if less than this has passed (one chunk can take ~40s, limit is 60s)
 
 export default async function handler(req, res) {
   const secret = process.env.CRON_SECRET;
-  if (!secret || req.headers.authorization !== `Bearer ${secret}`) {
-    return res.status(401).json({ error: 'Unauthorized' });
+  const given = String(req.headers.authorization || '').replace(/^Bearer /, '');
+  let allowed = !!secret && given === secret;
+  if (!allowed) { try { allowed = await cronTokenOk(makeCtx(), given); } catch { /* stays refused */ } }
+  if (!allowed) return res.status(401).json({ error: 'Unauthorized' });
+
+  const mode = req.query?.mode;
+  if (mode === 'new' || mode === 'night') {
+    try {
+      const r = await quickRefreshAll(mode === 'new' ? { latest: 50, oldest: 0 } : { latest: 100, oldest: 100 });
+      return res.status(200).json({ ok: r.failed === 0, mode, ...r });
+    } catch (e) {
+      return res.status(500).json({ ok: false, mode, error: e.message });
+    }
   }
 
   const started = Date.now();

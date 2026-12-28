@@ -11,3 +11,13 @@ This repo holds two separate apps that share one Supabase project.
 - `learniq/` is not uploaded to Vercel (`.vercelignore`). The channel-sync files are unchanged.
 - Vercel env vars used by both: `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `ADMIN_PASSWORD`. Learniq adds nothing new on Vercel.
 - Learniq setup and the Supabase table: [learniq/README.md](learniq/README.md), [learniq/supabase/schema.sql](learniq/supabase/schema.sql).
+
+## Video sync schedule (IST)
+
+| When | What |
+|---|---|
+| Every hour at :10 | Newest 50 videos of every channel |
+| 00:00 daily | Newest 100 + 100 longest-waiting videos, subscribers, views, likes |
+| 00:30-05:25, every 5 min | Full sync of channels not fully synced for about a week |
+
+The schedule lives in Supabase (`supabase/cron.sql`). Vercel's daily cron (4 PM) is a backup for the full sync.

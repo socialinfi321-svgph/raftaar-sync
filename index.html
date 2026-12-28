@@ -123,6 +123,7 @@
   <section aria-labelledby="h-list">
     <h2 id="h-list">Teachers ki list</h2>
     <div class="actions" style="margin-bottom:12px">
+      <button id="btnNew" type="button" class="small">Abhi refresh karo (nayi videos)</button>
       <button id="btnAll" type="button" class="quiet small">Sab active channels sync karo</button>
     </div>
     <ul id="channels" class="channels"></ul>
@@ -233,7 +234,11 @@
       st.className = 'meta status ' + (!c.active ? 'paused' : /^FAILED|nahi mila/i.test(c.last_status || '') ? 'bad' : /^ok/.test(c.last_status || '') ? 'ok' : /^adhura/.test(c.last_status || '') ? 'paused' : '');
       st.textContent = text + ' - ' + ago(c.last_synced_at);
 
-      li.appendChild(top); li.appendChild(meta); li.appendChild(st);
+      var fresh = document.createElement('div');
+      fresh.className = 'meta';
+      fresh.textContent = 'latest refresh: ' + ago(c.refreshed_at) + '   sabse purana video data: ' + (c.oldest_video_at ? ago(c.oldest_video_at) : '-');
+
+      li.appendChild(top); li.appendChild(meta); li.appendChild(st); li.appendChild(fresh);
       ul.appendChild(li);
     });
   }
@@ -290,6 +295,20 @@
       })
       .catch(function (e) { log(e.message, 'bad'); setBusy(false); })
       .then(reload);
+  });
+
+  $('btnNew').addEventListener('click', function () {
+    if (!$('pw').value) { log('Pehle password daalo.', 'bad'); return; }
+    setBusy(true);
+    log('Sab channels ki latest videos aa rahi hain...', 'warn');
+    api('refresh_new').then(function (r) {
+      r.results.forEach(function (x) {
+        if (x.error) log('  ' + x.handle + ' - ' + x.error, 'bad');
+        else log('  ' + x.handle + ' - ' + x.added + ' nayi, ' + x.updated + ' update');
+      });
+      log('Ho gaya: ' + r.added + ' nayi videos, ' + r.failed + ' channel me dikkat.', r.failed ? 'warn' : 'ok');
+    }).catch(function (e) { log(e.message, 'bad'); })
+      .then(function () { setBusy(false); return reload(); });
   });
 
   $('btnAll').addEventListener('click', function () {
