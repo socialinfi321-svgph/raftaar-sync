@@ -42,7 +42,7 @@ export default async function handler(req, res) {
         if (Date.now() - started > TIME_LIMIT_MS) break outer;
         const ctx = makeCtx(); // fresh quota counter per chunk
         try {
-          const r = await syncChannelChunk(ctx, { handle: row.handle, subjects: csv(row.subjects), class_levels: csv(row.class_levels) }, cursor, { startedAt: Date.now() });
+          const r = await syncChannelChunk(ctx, { handle: row.handle, subjects: csv(row.subjects), class_levels: csv(row.class_levels), min_published_at: row.min_published_at }, cursor, { startedAt: Date.now() });
           await saveChunkState(ctx, row.handle, r);
           report.push(`${row.handle}: ${r.note}`);
           if (r.done) break;

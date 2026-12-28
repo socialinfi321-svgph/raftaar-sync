@@ -71,7 +71,7 @@ export default async function handler(req, res) {
       const cursor = body.restart ? null : row.sync_cursor || null;
       let r;
       try {
-        r = await syncChannelChunk(ctx, { handle: row.handle, subjects: csv(row.subjects), class_levels: csv(row.class_levels) }, cursor, { startedAt: Date.now() });
+        r = await syncChannelChunk(ctx, { handle: row.handle, subjects: csv(row.subjects), class_levels: csv(row.class_levels), min_published_at: row.min_published_at }, cursor, { startedAt: Date.now() });
       } catch (e) {
         await setChannelStatus(ctx, row.handle, 'FAILED: ' + e.message);
         throw e;

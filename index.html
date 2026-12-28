@@ -227,6 +227,7 @@
       var parts = [];
       if (c.subjects) parts.push('subjects: ' + c.subjects);
       if (c.class_levels) parts.push('class: ' + c.class_levels);
+      if (c.min_published_at) parts.push('sirf ' + new Date(c.min_published_at).toLocaleDateString('en-IN') + ' ke baad ki videos');
       meta.textContent = parts.length ? parts.join('   ') : 'subject/class nahi diya';
 
       var st = document.createElement('div');
