@@ -1,4 +1,4 @@
-// Search of the Learnix app (raftaar-app). The answer of search_app() is the same for every student, so Vercel keeps it for 5 minutes
+// Search of the Learnix app (raftaar-app). The answer of search_app() is the same for every student, so Vercel keeps it for 30 minutes
 // and many students who write the same letters cost the database only one question.
 // Gives only what YouTube shows to everybody about a video. Nothing about a student comes in or goes out.
 const SUPABASE_URL = 'https://lmauqnfzcvhtxlznrwni.supabase.co';
@@ -13,6 +13,11 @@ export default async function handler(req, res) {
   const query = String(q || '').slice(0, 120);
   const offset = Math.min(Math.max(parseInt(o, 10) || 0, 0), 50000);
   if (!query.trim()) return res.status(400).json({ error: 'empty' });
+  // One letter matches thousands of videos: slow for the database, and no help to the student
+  if (typing === '1' && query.trim().length < 2) {
+    res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+    return res.status(200).json({ total: 0, good: 0, more: false, suggestions: [], items: [] });
+  }
 
   try {
     const key = process.env.SUPABASE_SERVICE_KEY.trim();
@@ -24,8 +29,8 @@ export default async function handler(req, res) {
     });
     if (!answer.ok) throw new Error(`database ${answer.status}`);
     const found = await answer.json();
-    // 5 minutes, and at most 5 more while a new answer is fetched
-    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=300');
+    // 30 minutes; after that the old answer is still given at once while a new one is fetched
+    res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=1800, stale-while-revalidate=3600');
     return res.status(200).json(found);
   } catch (e) {
     console.error(e.message);
