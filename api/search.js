@@ -16,14 +16,21 @@ export default async function handler(req, res) {
 
   try {
     const key = process.env.SUPABASE_SERVICE_KEY.trim();
-    const answer = await fetch(`${SUPABASE_URL}/rest/v1/rpc/search_app`, {
+    const ask = (name, body) => fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
       method: 'POST',
       headers: { apikey: key, ...(key.startsWith('eyJ') && { Authorization: `Bearer ${key}` }), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ p_query: query, p_sort: SORTS.includes(s) ? s : 'best', p_limit: typing === '1' ? 10 : 24, p_offset: offset, p_typing: typing === '1', p_exact: exact === '1' }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(5000)
     });
+    const isTyping = typing === '1';
+    // While typing only words. Until search-suggest.sql is applied they come from search_app().
+    let answer = isTyping ? await ask('search_suggest', { p_query: query }) : null;
+    if (!answer || answer.status === 404) {
+      answer = await ask('search_app', { p_query: query, p_sort: SORTS.includes(s) ? s : 'best', p_limit: isTyping ? 1 : 24, p_offset: offset, p_typing: isTyping, p_exact: exact === '1' });
+    }
     if (!answer.ok) throw new Error(`database ${answer.status}`);
     const found = await answer.json();
+    if (isTyping) found.items = [];
     // 5 minutes, and at most 5 more while a new answer is fetched
     res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=300');
     return res.status(200).json(found);
